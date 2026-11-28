@@ -152,7 +152,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
     for (const w of zoneWordPool) {
       if (!w.rootGroup) continue;
       const list = map.get(w.rootGroup) ?? [];
-      if (list.length < 6 && !list.includes(w.word)) {
+      if (!list.includes(w.word)) {
         list.push(w.word);
       }
       map.set(w.rootGroup, list);
@@ -163,8 +163,13 @@ export const StudySession: React.FC<StudySessionProps> = ({
   const rootSiblings = useMemo(() => {
     if (!currentWord?.rootGroup) return [];
     const members = rootGroupIndex.get(currentWord.rootGroup) ?? [];
-    return members.length >= 2 ? members : [];
-  }, [currentWord?.rootGroup, rootGroupIndex]);
+    if (members.length < 2) return [];
+    if (members.length <= 6) return members;
+    const idx = members.indexOf(currentWord.word);
+    if (idx === -1) return members.slice(0, 6);
+    const start = Math.max(0, Math.min(idx - 2, members.length - 6));
+    return members.slice(start, start + 6);
+  }, [currentWord?.rootGroup, currentWord?.word, rootGroupIndex]);
 
   useEffect(() => {
     if (!currentWord) return;

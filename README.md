@@ -5,7 +5,7 @@
 ### Android（推荐）
 
 - **最新版本**：https://github.com/wumouren114/loopvocab/releases/latest
-- **APK 直链**：https://github.com/wumouren114/loopvocab/releases/download/v4.0.2/LoopVocab-v4.0.2.apk
+- **APK 直链**：https://github.com/wumouren114/loopvocab/releases/download/v4.0.3/LoopVocab-v4.0.3.apk
 - 系统要求：Android 5.1（API 22）及以上
 
 安装步骤：
