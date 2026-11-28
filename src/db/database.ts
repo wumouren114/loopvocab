@@ -13,13 +13,6 @@ import {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/**
- * LoopVocab IndexedDB 数据库（基于 Dexie.js）
- * - wordProgress : 每个单词的学习状态（以确定性 wordId 为主键）
- * - studyLogs    : 20 分钟学习会话日志
- * - testLogs     : 词汇量测试报告历史
- * - customZones  : 用户通过 JSON/CSV 导入的自定义学习区词库
- */
 export class LoopVocabDB extends Dexie {
   wordProgress!: Table<WordProgress, string>;
   studyLogs!: Table<StudySessionLog, number>;
@@ -44,9 +37,6 @@ export class LoopVocabDB extends Dexie {
 
 export const db = new LoopVocabDB();
 
-/**
- * 创建默认的新词学习状态
- */
 export function createDefaultProgress(wordId: string, zone: ZoneId): WordProgress {
   return {
     wordId,
@@ -60,13 +50,15 @@ export function createDefaultProgress(wordId: string, zone: ZoneId): WordProgres
 }
 
 /**
- * 将测试模式答错或不认识的单词一键加入对应备考区生词队列
+ * 将测试模式答错/不认识的单词写入「测试错词本」（inTestWrongBook = true）
+ * 若 alsoEnqueueForStudy = true，同时提前加入对应备考区待复习队列
  */
-export async function enqueueWordsToZone(
+export async function recordTestWrongWords(
   words: Array<
     Pick<VocabWord, 'wordId' | 'zone'> &
       Partial<Pick<VocabWord, 'word' | 'pos' | 'meaning' | 'phoneticUS' | 'phoneticUK'>>
-  >
+  >,
+  alsoEnqueueForStudy = false
 ): Promise<number> {
   if (words.length === 0) return 0;
   const now = Date.now();
@@ -75,13 +67,16 @@ export async function enqueueWordsToZone(
   const updates: WordProgress[] = words.map((item, idx) => {
     const prev = existingList[idx];
     return {
+      ...prev,
       wordId: item.wordId,
       zone: item.zone,
-      masteryLevel: 0,
+      masteryLevel: alsoEnqueueForStudy ? 0 : prev?.masteryLevel ?? 0,
       errorCount: (prev?.errorCount ?? 0) + 1,
-      nextReviewAt: now,
+      nextReviewAt: alsoEnqueueForStudy ? now : prev?.nextReviewAt ?? now,
       lastReviewedAt: now,
-      status: 'learning',
+      status: alsoEnqueueForStudy ? 'learning' : prev?.status ?? 'learning',
+      inTestWrongBook: true,
+      requeueDelay: alsoEnqueueForStudy ? 0 : prev?.requeueDelay,
       word: item.word ?? prev?.word,
       pos: item.pos ?? prev?.pos,
       meaning: item.meaning ?? prev?.meaning,
@@ -94,9 +89,65 @@ export async function enqueueWordsToZone(
   return updates.length;
 }
 
+export async function enqueueWordsToZone(
+  words: Array<
+    Pick<VocabWord, 'wordId' | 'zone'> &
+      Partial<Pick<VocabWord, 'word' | 'pos' | 'meaning' | 'phoneticUS' | 'phoneticUK'>>
+  >
+): Promise<number> {
+  return recordTestWrongWords(words, true);
+}
+
 /**
- * 标记错词本中的单词为“已掌握”或重置回学习中
+ * 测试错词本点击「✓」：清除出测试错词本，并提前加入对应背诵区的下一轮任务
  */
+export async function resolveTestWrongWordToStudy(wordId: string): Promise<void> {
+  const prev = await db.wordProgress.get(wordId);
+  if (!prev) return;
+  const now = Date.now();
+  await db.wordProgress.put({
+    ...prev,
+    inTestWrongBook: false,
+    status: 'learning',
+    requeueDelay: 0,
+    nextReviewAt: now,
+    lastReviewedAt: now,
+  });
+}
+
+/**
+ * 已掌握单词点击「+」：重新乱序加入近期背诵任务（随机分配在下一轮或下下轮，不强行挤在最前，答对后可转绿）
+ * 返回被分配的轮次提示（0=下一轮, 1=下下轮）
+ */
+export async function requeueMasteredWordForReview(wordId: string): Promise<number> {
+  const prev = await db.wordProgress.get(wordId);
+  if (!prev) return 0;
+  // 随机落在下一轮（delay=0）或下下轮（delay=1），跨度紧凑不过长
+  const delay = Math.random() < 0.6 ? 0 : 1;
+  await db.wordProgress.put({
+    ...prev,
+    requeueDelay: delay,
+    nextReviewAt: Date.now(),
+  });
+  return delay;
+}
+
+/**
+ * 每次开启某分区背诵会话后，将尚未到本轮（requeueDelay > 0）的回炉词倒数减 1，确保下下轮自然浮现
+ */
+export async function tickZoneRequeueDelays(zone: ZoneId): Promise<void> {
+  const list = await db.wordProgress.where('zone').equals(zone).toArray();
+  const toUpdate: WordProgress[] = [];
+  for (const p of list) {
+    if (typeof p.requeueDelay === 'number' && p.requeueDelay > 0) {
+      toUpdate.push({ ...p, requeueDelay: p.requeueDelay - 1 });
+    }
+  }
+  if (toUpdate.length > 0) {
+    await db.wordProgress.bulkPut(toUpdate);
+  }
+}
+
 export async function updateWordStatusQuick(
   wordId: string,
   zone: ZoneId,
@@ -113,7 +164,10 @@ export async function updateWordStatusQuick(
       errorCount: prev?.errorCount ?? 0,
       nextReviewAt: now + 30 * DAY_MS,
       lastReviewedAt: now,
+      masteredAt: prev?.masteredAt ?? now,
+      masteryMark: prev?.masteryMark ?? 'green',
       status: 'mastered',
+      requeueDelay: undefined,
     });
   } else {
     await db.wordProgress.put({
@@ -125,13 +179,11 @@ export async function updateWordStatusQuick(
       nextReviewAt: now,
       lastReviewedAt: now,
       status: 'learning',
+      requeueDelay: 0,
     });
   }
 }
 
-/**
- * 解析 CSV 单行（支持双引号包裹逗号）
- */
 function parseCsvLine(line: string): string[] {
   const result: string[] = [];
   let current = '';
@@ -164,17 +216,13 @@ function clampDifficulty(val: unknown): 1 | 2 | 3 | 4 | 5 | 6 {
   return 3;
 }
 
-/**
- * 解析用户上传的自定义词库（支持 JSON 数组或 CSV 表格）并存入 IndexedDB
- * - JSON 支持标准 VocabWord 字段，也兼容 { word/name, meaning/trans, pos, phoneticUS/usphone, phoneticUK/ukphone, example, exampleCn, difficulty }
- * - CSV 支持表头：word,meaning,pos,phoneticUS,phoneticUK,example,exampleCn,difficulty（至少包含 word 和 meaning）
- */
 export async function importCustomVocabZone(
   zoneName: string,
   fileName: string,
   rawContent: string
 ): Promise<CustomVocabZone> {
-  const cleanName = zoneName.trim() || fileName.replace(/\.(json|csv)$/i, '').trim() || '自定义词库';
+  const cleanName =
+    zoneName.trim() || fileName.replace(/\.(json|csv)$/i, '').trim() || '自定义词库';
   const zoneId: CustomZoneId = `custom_${Date.now().toString(36)}`;
   const isCsv = fileName.toLowerCase().endsWith('.csv') || !rawContent.trim().startsWith('[');
 
@@ -186,9 +234,7 @@ export async function importCustomVocabZone(
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
-    if (lines.length === 0) {
-      throw new Error('CSV 文件为空');
-    }
+    if (lines.length === 0) throw new Error('CSV 文件为空');
     const firstCols = parseCsvLine(lines[0]).map((h) => h.toLowerCase());
     const hasHeader = firstCols.includes('word') || firstCols.includes('meaning');
     const headers = hasHeader
@@ -206,9 +252,7 @@ export async function importCustomVocabZone(
     }
   } else {
     const parsed = JSON.parse(rawContent);
-    if (!Array.isArray(parsed)) {
-      throw new Error('JSON 词库必须为数组格式 [...]');
-    }
+    if (!Array.isArray(parsed)) throw new Error('JSON 词库必须为数组格式 [...]');
     for (const item of parsed) {
       if (item && typeof item === 'object') {
         rawRows.push(item as Record<string, unknown>);
@@ -267,9 +311,6 @@ export async function importCustomVocabZone(
   return customZone;
 }
 
-/**
- * 删除自定义学习区及其对应学习进度
- */
 export async function deleteCustomVocabZone(zoneId: CustomZoneId): Promise<void> {
   await db.transaction('rw', db.customZones, db.wordProgress, async () => {
     await db.customZones.delete(zoneId);
@@ -277,9 +318,6 @@ export async function deleteCustomVocabZone(zoneId: CustomZoneId): Promise<void>
   });
 }
 
-/**
- * 导出全部学习数据为 JSON 备份对象
- */
 export async function exportBackupJSON(): Promise<BackupPayload> {
   const [wordProgress, studyLogs, testLogs, customZones] = await Promise.all([
     db.wordProgress.toArray(),
@@ -288,7 +326,7 @@ export async function exportBackupJSON(): Promise<BackupPayload> {
     db.customZones.toArray(),
   ]);
   return {
-    version: '2.0.0',
+    version: '4.1.0',
     exportedAt: new Date().toISOString(),
     wordProgress,
     studyLogs,
@@ -297,9 +335,6 @@ export async function exportBackupJSON(): Promise<BackupPayload> {
   };
 }
 
-/**
- * 从 JSON 备份导入并合并学习数据
- */
 export async function importBackupJSON(raw: string): Promise<{
   progressCount: number;
   studyLogCount: number;

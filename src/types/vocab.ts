@@ -12,41 +12,38 @@ export type ZoneId = BuiltInZoneId | CustomZoneId;
 
 export type WordStatus = 'new' | 'learning' | 'mastered';
 
+/**
+ * 已掌握单词的掌握来源标记：
+ * - green  : 首轮直接认识（或回炉复习直接答对转正）
+ * - yellow : 先模糊、后在统一抽查中掌握
+ * - red    : 先不认识、后在统一抽查中掌握
+ */
+export type MasteryMark = 'green' | 'yellow' | 'red';
+
 export type AccentType = 'us' | 'uk';
 
 export type SpeechRate = 0.8 | 1.0 | 1.2;
 
 export type RatingType = 'unknown' | 'fuzzy' | 'known';
 
-/**
- * 确定性 wordId 生成规则：`${zone}_${word.toLowerCase().trim()}`
- * 确保全量词库迭代更新后，IndexedDB 中的学习进度不会错位
- */
 export function makeWordId(zone: ZoneId, word: string): string {
   return `${zone}_${word.toLowerCase().trim()}`;
 }
 
-/**
- * 单词词条结构（兼容 360 词 MVP 与全量开源考纲词库）
- * 注：若源词库缺音标或例句则置空字符串，前端优雅隐藏，绝不伪造数据
- */
 export interface VocabWord {
   wordId: string;
   word: string;
   zone: ZoneId;
   phoneticUS: string;
   phoneticUK: string;
-  pos: string; // e.g. 'n.', 'v.', 'adj.', 'adv.'
-  meaning: string; // 核心考义
-  example: string; // 简短英文例句（缺省为空字符串）
-  exampleCn: string; // 例句中文翻译（缺省为空字符串）
+  pos: string;
+  meaning: string;
+  example: string;
+  exampleCn: string;
   difficulty: 1 | 2 | 3 | 4 | 5 | 6;
-  rootGroup?: string; // 词根聚类标识（多词词簇用于同根联想提示）
+  rootGroup?: string;
 }
 
-/**
- * 轻量元数据索引结构（public/data/vocab/meta.json）
- */
 export interface VocabMetaIndex {
   generatedAt: string;
   totalWords: number;
@@ -60,9 +57,6 @@ export interface VocabMetaIndex {
   >;
 }
 
-/**
- * 用户导入的自定义学习区（持久化于 IndexedDB）
- */
 export interface CustomVocabZone {
   id: CustomZoneId;
   name: string;
@@ -73,10 +67,6 @@ export interface CustomVocabZone {
   words: VocabWord[];
 }
 
-/**
- * IndexedDB 持久化的单词学习状态
- * 附带可选的轻量词条快照字段，使错词本无需拉取全部 6 个全量词库即可秒开渲染
- */
 export interface WordProgress {
   wordId: string;
   zone: ZoneId;
@@ -85,7 +75,12 @@ export interface WordProgress {
   nextReviewAt: number; // Unix timestamp (ms)
   lastReviewedAt: number; // Unix timestamp (ms)
   status: WordStatus;
-  // 可选快照字段（向后兼容旧记录）
+  // V4.1 掌握标记与错词本来源字段
+  masteryMark?: MasteryMark; // 'green' | 'yellow' | 'red'
+  masteredAt?: number; // 加入已掌握的时间戳（用于按日期排序与筛选）
+  inTestWrongBook?: boolean; // 是否处于“测试模式错词本”中
+  requeueDelay?: number; // 手动回炉或错词入列后的延迟轮次（0=立刻下一轮, 1=下下轮）
+  // 轻快照字段
   word?: string;
   pos?: string;
   meaning?: string;
@@ -93,9 +88,6 @@ export interface WordProgress {
   phoneticUK?: string;
 }
 
-/**
- * 学习会话记录（用于数据统计）
- */
 export interface StudySessionLog {
   id?: number;
   zone: ZoneId;
@@ -108,22 +100,34 @@ export interface StudySessionLog {
   knownCount: number;
 }
 
-/**
- * 词汇量测试历史记录
- */
 export interface VocabTestLog {
   id?: number;
   testedAt: number;
   estimatedVocab: number;
+  levelLabel?: string;
+  confidenceLabel?: string;
+  guessingPenaltyNote?: string;
   correctCount: number;
   totalQuestions: number;
   levelAccuracies: Record<number, { correct: number; total: number }>;
+  stageSummaries?: Array<{
+    stage: 1 | 2 | 3;
+    name: string;
+    total: number;
+    correct: number;
+    accuracyPercent: number;
+    avgElapsedSec: number;
+  }>;
+  zoneCoverages?: Array<{
+    zone: ZoneId;
+    zoneName: string;
+    shortName: string;
+    targetVocab: number;
+    coveragePercent: number;
+  }>;
   wrongWordIds: string[];
 }
 
-/**
- * 全局用户偏好设置（发音 + 主题 + 单次学习目标）
- */
 export interface AppSettings {
   accent: AccentType;
   autoPlay: boolean;

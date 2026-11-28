@@ -110,7 +110,7 @@ export const App: React.FC = () => {
           />
         )}
 
-        {activeTab === 'stats' && <WrongBookStats settings={settings} />}
+        {activeTab === 'stats' && <WrongBookStats settings={settings} onGoToTest={() => handleChangeTab('test')} />}
 
         {activeTab === 'settings' && (
           <SettingsView

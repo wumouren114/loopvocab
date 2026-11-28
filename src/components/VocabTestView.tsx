@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import type { AppSettings } from '../types/vocab';
 import { getZoneMeta, loadTestPool, loadVocabMeta } from '../data/vocabRegistry';
-import { db, enqueueWordsToZone } from '../db/database';
+import { db, enqueueWordsToZone, recordTestWrongWords } from '../db/database';
 import {
   VocabTestEngine,
   STAGE_CONFIGS,
@@ -142,16 +142,43 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
               total: finalReport.levelStats[d].total,
             };
           }
-          await db.testLogs.add({
-            testedAt: Date.now(),
-            estimatedVocab: finalReport.estimatedVocab,
-            correctCount: finalReport.correctCount,
-            totalQuestions: finalReport.totalQuestions,
-            levelAccuracies,
-            wrongWordIds: finalReport.wrongWords.map((w) => w.wordId),
-          });
+
+          // 自动保存完整测评报告（供统计页点击「估算词汇量」回看）+ 将本次测试错词自动收录进测试错词本
+          await Promise.all([
+            db.testLogs.add({
+              testedAt: Date.now(),
+              estimatedVocab: finalReport.estimatedVocab,
+              levelLabel: finalReport.levelLabel,
+              confidenceLabel: finalReport.confidenceLabel,
+              guessingPenaltyNote: finalReport.guessingPenaltyNote,
+              correctCount: finalReport.correctCount,
+              totalQuestions: finalReport.totalQuestions,
+              levelAccuracies,
+              stageSummaries: finalReport.stageSummaries.map((s) => ({
+                stage: s.stage,
+                name: s.name,
+                total: s.total,
+                correct: s.correct,
+                accuracyPercent: s.accuracyPercent,
+                avgElapsedSec: s.avgElapsedSec,
+              })),
+              zoneCoverages: finalReport.zoneCoverages,
+              wrongWordIds: finalReport.wrongWords.map((w) => w.wordId),
+            }),
+            recordTestWrongWords(
+              finalReport.wrongWords.map((w) => ({
+                wordId: w.wordId,
+                zone: w.zone,
+                word: w.word,
+                pos: w.pos,
+                meaning: w.meaning,
+                phoneticUS: w.phoneticUS,
+                phoneticUK: w.phoneticUK,
+              })),
+              false
+            ),
+          ]);
         } else if (result.stageJustCompleted) {
-          // 刚打完第 1 关或第 2 关：进入关间小结过渡页，缓解疲劳并展示定位进度
           audioPlayer.stopAll();
           setCompletedStageSummary(engine.getStageSummary(result.stageJustCompleted));
           setFeedback(null);
@@ -168,7 +195,6 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
     [feedback, stage]
   );
 
-  // 每题独立倒计时（第 1/2 关 6 秒，第 3 关 5 秒）
   useEffect(() => {
     if (stage !== 'running' || !question || feedback) return;
     const limitMs = question.timeLimitSec * 1000;
@@ -232,55 +258,52 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
     setEnqueuedCount(count);
   };
 
-  // -------------------- 阶段 1：三关测评说明页 --------------------
+  // -------------------- 阶段 1：紧凑一屏测评说明页（手机免下滑直接点“开始第一关测试”） --------------------
   if (stage === 'intro') {
     return (
-      <div className="max-w-2xl mx-auto py-6">
-        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-8 shadow-sm space-y-6">
-          <div className="space-y-2">
-            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+      <div className="max-w-lg mx-auto py-1">
+        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-4 sm:p-6 shadow-sm space-y-4">
+          <div className="space-y-1.5">
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
               <ShieldCheck className="w-3.5 h-3.5" /> 三关防虚高自适应词汇测评
             </span>
-            <h1 className="text-2xl sm:text-3xl font-bold text-slate-900 dark:text-white">
-              三关 × 20 词，严谨测出真实词汇量
+            <h1 className="text-xl font-bold text-slate-900 dark:text-white">
+              三关 × 20 词，精准测出真实词汇量
             </h1>
-            <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-              共 {TEST_TOTAL_QUESTIONS} 题，分三关递进校验并内置「四选一盲猜折减」与「第三关复核校准」。遇到不认识的词请直接点「完全不认识」（不扣盲猜惩罚），结果更接近真实水平。
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              共 {TEST_TOTAL_QUESTIONS} 题，内置四选一盲猜折减与第三关复核校准；不认识请直接点「完全不认识」，测试错词会自动记入统计页错词本。
             </p>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
+          <div className="space-y-2">
             {STAGE_CONFIGS.map((cfg) => (
               <div
                 key={cfg.stage}
-                className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 p-4 border border-paper-200/80 dark:border-slate-800 space-y-1.5"
+                className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 px-3.5 py-2.5 border border-paper-200/80 dark:border-slate-800 flex items-start justify-between gap-2"
               >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-sage-600 dark:text-sage-400">
-                    {cfg.shortName}
-                  </span>
-                  <span className="text-[11px] font-mono text-slate-400">
-                    {cfg.questionCount}题 · {cfg.timeLimitSec}s/题
-                  </span>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                    {cfg.name}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                    {cfg.description}
+                  </div>
                 </div>
-                <div className="font-bold text-slate-800 dark:text-slate-200">
-                  {cfg.name.replace(/^第[一二三]关 · /, '')}
-                </div>
-                <div className="text-xs text-slate-500 leading-relaxed">
-                  {cfg.description}
-                </div>
+                <span className="text-[11px] font-mono text-sage-600 dark:text-sage-400 font-semibold shrink-0">
+                  {cfg.questionCount}题·{cfg.timeLimitSec}s
+                </span>
               </div>
             ))}
           </div>
 
           {loadError && (
-            <div className="rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+            <div className="rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
               {loadError}
             </div>
           )}
 
-          <div className="flex flex-col sm:flex-row items-center justify-between gap-4 pt-2 border-t border-paper-100 dark:border-slate-800">
-            <label className="inline-flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
+          <div className="space-y-3 pt-1 border-t border-paper-100 dark:border-slate-800">
+            <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
               <input
                 type="checkbox"
                 checked={settings.autoPlay}
@@ -295,7 +318,7 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
             <button
               disabled={starting}
               onClick={startNewTest}
-              className="w-full sm:w-auto px-7 py-3 rounded-xl bg-sage-600 hover:bg-sage-500 disabled:opacity-60 text-white font-semibold shadow-sm transition-colors inline-flex items-center justify-center gap-2"
+              className="w-full py-3 rounded-2xl bg-sage-600 hover:bg-sage-500 active:scale-[0.99] disabled:opacity-60 text-white text-sm font-semibold shadow-sm transition-all inline-flex items-center justify-center gap-2"
             >
               {starting ? (
                 <>
@@ -313,43 +336,43 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
     );
   }
 
-  // -------------------- 阶段 2：关间小结过渡页（第 1 关 / 第 2 关结束） --------------------
+  // -------------------- 阶段 2：关间小结过渡页 --------------------
   if (stage === 'stage_break' && completedStageSummary) {
     const nextStageNum = (completedStageSummary.stage + 1) as TestStageNumber;
     const nextCfg = STAGE_CONFIGS[nextStageNum - 1];
 
     return (
-      <div className="max-w-xl mx-auto py-8">
-        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-8 shadow-sm text-center space-y-6">
+      <div className="max-w-lg mx-auto py-8">
+        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-7 shadow-sm text-center space-y-5">
           <div className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full text-xs font-semibold bg-sage-50 text-sage-700 dark:bg-sage-900/50 dark:text-sage-300">
             <CheckCircle2 className="w-4 h-4" /> {completedStageSummary.name}已完成
           </div>
 
           <div className="space-y-1.5">
-            <h2 className="text-2xl font-bold text-slate-900 dark:text-white">
+            <h2 className="text-xl font-bold text-slate-900 dark:text-white">
               准备进入 {nextCfg.name}
             </h2>
-            <p className="text-sm text-slate-500 dark:text-slate-400">
-              {nextCfg.description}（本关 {nextCfg.questionCount} 题，每题限时 {nextCfg.timeLimitSec} 秒）
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {nextCfg.description}（{nextCfg.questionCount} 题 · 每题 {nextCfg.timeLimitSec} 秒）
             </p>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
-            <div className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 p-4 border border-paper-200/80 dark:border-slate-800">
-              <div className="text-xs text-slate-500">本关答对</div>
-              <div className="text-2xl font-bold font-mono text-sage-600 dark:text-sage-400 mt-1">
+          <div className="grid grid-cols-3 gap-2.5">
+            <div className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 p-3.5 border border-paper-200/80 dark:border-slate-800">
+              <div className="text-[11px] text-slate-500">本关答对</div>
+              <div className="text-xl font-bold font-mono text-sage-600 dark:text-sage-400 mt-0.5">
                 {completedStageSummary.correct}/{completedStageSummary.total}
               </div>
             </div>
-            <div className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 p-4 border border-paper-200/80 dark:border-slate-800">
-              <div className="text-xs text-slate-500">当前锁定难度</div>
-              <div className="text-2xl font-bold font-mono text-slate-900 dark:text-white mt-1">
+            <div className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 p-3.5 border border-paper-200/80 dark:border-slate-800">
+              <div className="text-[11px] text-slate-500">锁定难度</div>
+              <div className="text-xl font-bold font-mono text-slate-900 dark:text-white mt-0.5">
                 Lv.{completedStageSummary.focusDifficulty}
               </div>
             </div>
-            <div className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 p-4 border border-paper-200/80 dark:border-slate-800">
-              <div className="text-xs text-slate-500">平均作答</div>
-              <div className="text-2xl font-bold font-mono text-slate-900 dark:text-white mt-1">
+            <div className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 p-3.5 border border-paper-200/80 dark:border-slate-800">
+              <div className="text-[11px] text-slate-500">平均用时</div>
+              <div className="text-xl font-bold font-mono text-slate-900 dark:text-white mt-0.5">
                 {completedStageSummary.avgElapsedSec}s
               </div>
             </div>
@@ -357,9 +380,9 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
 
           <button
             onClick={proceedToNextStage}
-            className="w-full py-3.5 px-5 rounded-xl bg-sage-600 hover:bg-sage-500 text-white font-semibold shadow-sm transition-colors inline-flex items-center justify-center gap-2"
+            className="w-full py-3.5 px-5 rounded-2xl bg-sage-600 hover:bg-sage-500 text-white font-semibold shadow-sm transition-colors inline-flex items-center justify-center gap-2"
           >
-            进入 {nextCfg.shortName}（按 Enter / Space 继续）
+            进入 {nextCfg.shortName}
             <ArrowRight className="w-4 h-4" />
           </button>
         </div>
@@ -379,8 +402,7 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
         : question.word.phoneticUK || question.word.phoneticUS;
 
     return (
-      <div className="max-w-2xl mx-auto space-y-5">
-        {/* 三关步骤指示条 */}
+      <div className="max-w-lg mx-auto space-y-4">
         <div className="grid grid-cols-3 gap-2">
           {STAGE_CONFIGS.map((cfg) => {
             const done = question.stage > cfg.stage;
@@ -388,7 +410,7 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
             return (
               <div
                 key={cfg.stage}
-                className={`rounded-xl px-3 py-2 border text-xs flex items-center justify-between transition-colors ${
+                className={`rounded-xl px-2.5 py-1.5 border text-xs flex items-center justify-between transition-colors ${
                   active
                     ? 'border-sage-500 bg-sage-50/70 dark:bg-sage-900/30 text-sage-800 dark:text-sage-200 font-semibold'
                     : done
@@ -409,7 +431,6 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
           })}
         </div>
 
-        {/* 顶部极简返回 + 题号与限时倒计时 */}
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 flex-wrap">
             <button
@@ -424,14 +445,14 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
               <ArrowLeft className="w-4 h-4" />
             </button>
             <span className="text-sm font-mono font-bold text-slate-800 dark:text-slate-100">
-              总第 {question.index}/{TEST_TOTAL_QUESTIONS} 题
+              {question.index}/{TEST_TOTAL_QUESTIONS}
             </span>
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-paper-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-              {stageCfg.name} · 难度 Lv.{question.difficulty}
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-paper-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+              {stageCfg.shortName} · Lv.{question.difficulty}
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5 text-sm font-mono font-semibold">
+          <div className="flex items-center gap-1 text-sm font-mono font-semibold">
             <Timer
               className={`w-4 h-4 ${
                 isUrgent ? 'text-rose-500' : 'text-sage-600 dark:text-sage-400'
@@ -443,8 +464,7 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
           </div>
         </div>
 
-        {/* 倒计时条 */}
-        <div className="h-2 w-full rounded-full bg-paper-200 dark:bg-slate-800 overflow-hidden">
+        <div className="h-1.5 w-full rounded-full bg-paper-200 dark:bg-slate-800 overflow-hidden">
           <div
             className={`h-full transition-all duration-100 ease-linear ${
               isUrgent ? 'bg-rose-500' : 'bg-sage-500'
@@ -453,37 +473,35 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
           />
         </div>
 
-        {/* 题目卡片 */}
-        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-7 sm:p-9 shadow-sm space-y-7">
-          <div className="text-center space-y-3">
+        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-5 sm:p-7 shadow-sm space-y-5">
+          <div className="text-center space-y-2.5">
             <div className="inline-flex items-center gap-2 flex-wrap justify-center">
               {question.word.pos && (
                 <span className="px-2 py-0.5 rounded bg-paper-100 dark:bg-slate-800 text-xs font-mono text-slate-500 dark:text-slate-400">
                   {question.word.pos}
                 </span>
               )}
-              <h2 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-slate-900 dark:text-white">
+              <h2 className="text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white">
                 {question.word.word}
               </h2>
             </div>
 
-            <div className="flex items-center justify-center gap-2">
+            <div className="flex items-center justify-center">
               <button
                 onClick={() => audioPlayer.playWord(question.word.word, true)}
-                className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-paper-100 dark:bg-slate-800 hover:bg-sage-50 dark:hover:bg-sage-700/30 text-sm text-slate-700 dark:text-slate-200 transition-colors"
+                className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-paper-100 dark:bg-slate-800 text-xs text-slate-700 dark:text-slate-200"
               >
-                <Volume2 className="w-4 h-4 text-sage-600 dark:text-sage-400" />
+                <Volume2 className="w-3.5 h-3.5 text-sage-600 dark:text-sage-400" />
                 {qPhonetic ? (
-                  <span className="font-mono text-xs">{qPhonetic}</span>
+                  <span className="font-mono">{qPhonetic}</span>
                 ) : (
-                  <span className="text-xs">重听读音</span>
+                  <span>重听读音</span>
                 )}
-                <span className="text-[11px] text-slate-400">(R)</span>
               </button>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-2.5">
             {question.options.map((opt, idx) => {
               let btnStyle =
                 'bg-paper-50 dark:bg-slate-950/70 border-paper-200 dark:border-slate-800 hover:border-sage-500 text-slate-800 dark:text-slate-100';
@@ -506,12 +524,12 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
                   key={opt.id}
                   disabled={Boolean(feedback)}
                   onClick={() => handleAnswer(opt.id)}
-                  className={`text-left px-4 py-4 rounded-2xl border font-medium transition-all flex items-center gap-3 ${btnStyle}`}
+                  className={`text-left px-4 py-3.5 rounded-2xl border font-medium transition-all flex items-center gap-3 ${btnStyle}`}
                 >
                   <span className="w-6 h-6 rounded-lg bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-700 text-xs font-mono flex items-center justify-center shrink-0">
                     {idx + 1}
                   </span>
-                  <span className="text-sm sm:text-base">{opt.meaning}</span>
+                  <span className="text-sm">{opt.meaning}</span>
                 </button>
               );
             })}
@@ -520,9 +538,9 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
           <button
             disabled={Boolean(feedback)}
             onClick={() => handleAnswer('unknown')}
-            className="w-full py-3 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 text-sm font-medium text-slate-500 dark:text-slate-400 hover:border-rose-400 hover:text-rose-600 dark:hover:text-rose-400 transition-colors"
+            className="w-full py-2.5 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-500 dark:text-slate-400 hover:border-rose-400 hover:text-rose-600"
           >
-            完全不认识（快捷键 0 · 不扣盲猜分）
+            完全不认识（不扣盲猜分）
           </button>
         </div>
       </div>
@@ -539,179 +557,142 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
         : 'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300';
 
     return (
-      <div className="space-y-6">
-        <section className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm space-y-6">
-          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-6">
-            <div className="space-y-2">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-xs font-semibold text-sage-600 dark:text-sage-400 uppercase tracking-wider">
+      <div className="max-w-lg mx-auto space-y-4">
+        <section className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-5 shadow-sm space-y-5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-[11px] font-semibold text-sage-600 dark:text-sage-400">
                   三关严谨词汇量报告
                 </span>
-                <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-sage-50 text-sage-700 dark:bg-sage-900/50 dark:text-sage-300">
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-sage-50 text-sage-700 dark:bg-sage-900/50 dark:text-sage-300">
                   {report.levelLabel}
                 </span>
-                <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${confidenceStyle}`}>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${confidenceStyle}`}
+                >
                   {report.confidenceLabel}
                 </span>
               </div>
-              <div className="flex items-baseline gap-3 flex-wrap">
-                <span className="text-5xl font-extrabold font-mono text-slate-900 dark:text-white">
+              <div className="flex items-baseline gap-2">
+                <span className="text-4xl font-extrabold font-mono text-slate-900 dark:text-white">
                   {report.estimatedVocab.toLocaleString()}
                 </span>
-                <span className="text-sm text-slate-500 dark:text-slate-400">
-                  词（三关共答对 {report.correctCount}/{report.totalQuestions}，总正确率{' '}
-                  {report.accuracyPercent}%）
+                <span className="text-xs text-slate-500">
+                  词（答对 {report.correctCount}/{report.totalQuestions}）
                 </span>
               </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
                 {report.guessingPenaltyNote}
               </p>
             </div>
 
             <button
               onClick={startNewTest}
-              className="px-5 py-2.5 rounded-xl border border-paper-200 dark:border-slate-700 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:border-sage-500 transition-colors inline-flex items-center gap-2 self-start md:self-center"
+              className="p-2.5 rounded-xl border border-paper-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 shrink-0"
+              title="重新测试"
             >
-              <RotateCcw className="w-4 h-4" /> 重新测试
+              <RotateCcw className="w-4 h-4" />
             </button>
           </div>
 
-          {/* 三关分阶段战绩对比 */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-3 gap-2">
             {report.stageSummaries.map((st) => (
               <div
                 key={st.stage}
-                className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 border border-paper-200/80 dark:border-slate-800 p-4 space-y-1"
+                className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 border border-paper-200/80 dark:border-slate-800 p-3 text-center"
               >
-                <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                  {st.name}
+                <div className="text-[10px] text-slate-500">第 {st.stage} 关</div>
+                <div className="text-base font-bold font-mono text-slate-900 dark:text-white mt-0.5">
+                  {st.accuracyPercent}%
                 </div>
-                <div className="flex items-baseline justify-between">
-                  <span className="text-xl font-bold font-mono text-slate-900 dark:text-white">
-                    {st.correct}/{st.total}
-                  </span>
-                  <span className="text-xs font-mono text-sage-600 dark:text-sage-400">
-                    正确率 {st.accuracyPercent}% · 均时 {st.avgElapsedSec}s
-                  </span>
+                <div className="text-[10px] text-slate-400 font-mono">
+                  {st.correct}/{st.total} · {st.avgElapsedSec}s
                 </div>
               </div>
             ))}
           </div>
 
-          {/* 6 大考纲覆盖率进度条 */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-2 gap-2.5">
             {report.zoneCoverages.map((cov) => (
               <div
                 key={cov.zone}
-                className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 border border-paper-200/80 dark:border-slate-800 p-4 space-y-2"
+                className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 border border-paper-200/80 dark:border-slate-800 p-3 space-y-1.5"
               >
-                <div className="flex items-center justify-between text-sm">
+                <div className="flex items-center justify-between text-xs">
                   <span className="font-semibold text-slate-800 dark:text-slate-200">
-                    {cov.zoneName}
+                    {cov.shortName}
                   </span>
                   <span className="font-mono font-bold text-sage-600 dark:text-sage-400">
                     {cov.coveragePercent}%
                   </span>
                 </div>
-                <div className="h-2 rounded-full bg-paper-200 dark:bg-slate-800 overflow-hidden">
+                <div className="h-1.5 rounded-full bg-paper-200 dark:bg-slate-800 overflow-hidden">
                   <div
-                    className="h-full rounded-full bg-sage-500 transition-all duration-500"
+                    className="h-full rounded-full bg-sage-500"
                     style={{ width: `${cov.coveragePercent}%` }}
                   />
-                </div>
-                <div className="text-[11px] text-slate-400">
-                  本区词库实录 {cov.targetVocab.toLocaleString()} 词
                 </div>
               </div>
             ))}
           </div>
         </section>
 
-        <section className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <div>
-              <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <AlertCircle className="w-5 h-5 text-rose-500" />
-                本次答错 / 不认识单词（{report.wrongWords.length} 个）
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                点击小喇叭随时点读，支持一键导入各自对应的备考区待复习生词队列。
-              </p>
-            </div>
-
+        <section className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-5 shadow-sm space-y-4">
+          <div className="space-y-2">
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+              <AlertCircle className="w-4 h-4 text-rose-500" />
+              本次测试错词（{report.wrongWords.length} 个 · 已自动同步至统计错词本）
+            </h2>
             {report.wrongWords.length > 0 && (
               <button
                 onClick={handleEnqueueWrongWords}
                 disabled={enqueuedCount !== null}
-                className={`px-4 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center gap-2 transition-colors shrink-0 ${
+                className={`w-full py-2.5 px-4 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 ${
                   enqueuedCount !== null
                     ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
-                    : 'bg-sage-600 hover:bg-sage-500 text-white shadow-sm'
+                    : 'bg-sage-600 hover:bg-sage-500 text-white'
                 }`}
               >
                 {enqueuedCount !== null ? (
                   <>
-                    <CheckCircle2 className="w-4 h-4" /> 已加入 {enqueuedCount} 词至对应备考区
+                    <CheckCircle2 className="w-4 h-4" /> 已全部提前加入对应备考区队列
                   </>
                 ) : (
                   <>
-                    <PlusCircle className="w-4 h-4" /> 一键加入对应备考区生词队列
+                    <PlusCircle className="w-4 h-4" /> 一键提前加入对应备考区背诵队列
                   </>
                 )}
               </button>
             )}
           </div>
 
-          {report.wrongWords.length === 0 ? (
-            <div className="py-10 text-center text-sm text-sage-600 dark:text-sage-400">
-              太棒了！三关共 60 题全部答对，没有遗漏单词。
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {report.wrongWords.map((w) => {
-                const ph =
-                  settings.accent === 'us'
-                    ? w.phoneticUS || w.phoneticUK
-                    : w.phoneticUK || w.phoneticUS;
-                return (
-                  <div
-                    key={w.wordId}
-                    className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 border border-paper-200/80 dark:border-slate-800 p-4 flex items-start justify-between gap-3"
-                  >
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-bold text-slate-900 dark:text-white">
-                          {w.word}
-                        </span>
-                        {ph && (
-                          <span className="text-xs font-mono text-slate-400">
-                            {ph}
-                          </span>
-                        )}
-                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-paper-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                          {getZoneMeta(w.zone).shortName}
-                        </span>
-                      </div>
-                      <div className="text-sm text-slate-700 dark:text-slate-300">
-                        {w.pos && (
-                          <span className="font-mono text-xs text-sage-600 dark:text-sage-400 mr-1.5">
-                            {w.pos}
-                          </span>
-                        )}
-                        {w.meaning}
-                      </div>
+          {report.wrongWords.length > 0 && (
+            <div className="divide-y divide-paper-100 dark:divide-slate-800">
+              {report.wrongWords.map((w) => (
+                <div key={w.wordId} className="py-2.5 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-bold text-sm text-slate-900 dark:text-white">
+                        {w.word}
+                      </span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-paper-100 dark:bg-slate-800 text-slate-500">
+                        {getZoneMeta(w.zone).shortName}
+                      </span>
                     </div>
-
-                    <button
-                      onClick={() => audioPlayer.playWord(w.word, true)}
-                      title="点读发音"
-                      className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 text-sage-600 dark:text-sage-400 hover:border-sage-500 transition-colors shrink-0"
-                    >
-                      <Volume2 className="w-4 h-4" />
-                    </button>
+                    <div className="text-xs text-slate-600 dark:text-slate-300 truncate">
+                      {w.pos && <span className="font-mono text-sage-600 mr-1">{w.pos}</span>}
+                      {w.meaning}
+                    </div>
                   </div>
-                );
-              })}
+                  <button
+                    onClick={() => audioPlayer.playWord(w.word, true)}
+                    className="p-2 rounded-xl border border-paper-200 dark:border-slate-800 text-sage-600 dark:text-sage-400 shrink-0"
+                  >
+                    <Volume2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
             </div>
           )}
         </section>

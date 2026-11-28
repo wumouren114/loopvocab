@@ -1,26 +1,12 @@
-import type { RatingType, VocabWord, WordProgress, ZoneId } from '../types/vocab';
+import type {
+  MasteryMark,
+  RatingType,
+  VocabWord,
+  WordProgress,
+  ZoneId,
+} from '../types/vocab';
 import { createDefaultProgress } from '../db/database';
 
-/**
- * ============================================================================
- * LoopVocab V4 无压迫感两阶段背词调度引擎（LoopScheduler）
- * ============================================================================
- * 核心理念：取消“即时插队”的压迫感，改为“先顺滑通刷，后统一抽查”两阶段流：
- *
- * 1. 阶段一 `first_pass`（首轮通刷）：
- *    - 选词按 REVIEW_RATIO (0.3) 混入跨天到期旧词 + 70% 新词（沿用词根聚类乱序）。
- *    - 选「认识」：计入本轮已攻克进度（conqueredCount + 1），本轮不再出现。
- *    - 选「模糊 / 不认识」：不计入进度，悄悄收入 `pendingReviewPool`，立刻切下一个新词，不打断节奏。
- * 2. 过渡态 `review_transition`（首轮完成轻量提示）：
- *    - 首轮所有词过完后，若 `pendingReviewPool` 非空，展示「首轮完成！开始统一抽查本轮 X 个生词」。
- * 3. 阶段二 `unified_review`（生词统一抽查清零）：
- *    - 打乱 `pendingReviewPool` 集中抽查。
- *    - 答对（认识）：移出抽查池，计入已攻克进度（conqueredCount + 1）。
- *    - 仍不会/模糊：放回当前抽查池末尾，等本轮其他生词过完后再出现，直到抽查池全部清零。
- * 4. 跨天遗忘曲线（IndexedDB）：
- *    - 认识：按 1 / 2 / 4 / 7 / 15 / 30 天阶梯递增（首次认识精准 +1 天）。
- *    - 模糊 / 不认识：下次复习 +1 天（不认识 masteryLevel 归 0 且 errorCount + 1）。
- */
 export const SESSION_TARGET = 30;
 export const REVIEW_RATIO = 0.3;
 export const REVIEW_STEP_DAYS = [1, 2, 4, 7, 15, 30] as const;
@@ -71,11 +57,11 @@ export interface LoopSessionSnapshot {
   zone: ZoneId;
   phase: LoopPhase;
   currentWord: VocabWord | null;
-  sessionTotalWords: number; // 本轮规划的总词数
-  conqueredCount: number; // 本轮已攻克词数（进度条分子：仅答对才 +1）
-  firstPassSeenCount: number; // 首轮已过词数
-  pendingReviewCount: number; // 待抽查池剩余生词数
-  initialWeakCount: number; // 首轮进入待抽查池的生词总数
+  sessionTotalWords: number;
+  conqueredCount: number;
+  firstPassSeenCount: number;
+  pendingReviewCount: number;
+  initialWeakCount: number;
   stats: {
     unknown: number;
     fuzzy: number;
@@ -93,14 +79,20 @@ function shuffle<T>(items: T[]): T[] {
 }
 
 /**
- * 计算更新后的 IndexedDB WordProgress 状态（含轻快照字段）
+ * 计算更新后的 IndexedDB WordProgress 状态：
+ * - 选「认识」直接加入「已掌握」（status = 'mastered'），并根据本轮历史打上红/黄/绿点：
+ *   - sessionMark === 'green' ：首轮直接认识（或回炉复习直接答对转正消掉红黄点！）
+ *   - sessionMark === 'yellow'：本轮先标过「模糊」，抽查后掌握
+ *   - sessionMark === 'red'   ：本轮先标过「不认识」，抽查后掌握
+ * - 仍严格保留艾宾浩斯 1 / 2 / 4 / 7 / 15 / 30 天跨天复习间隔
  */
 export function computeNextWordProgress(
   prev: WordProgress | undefined,
   wordObj: VocabWord,
   zone: ZoneId,
   rating: RatingType,
-  now = Date.now()
+  now = Date.now(),
+  sessionMark: MasteryMark = 'green'
 ): WordProgress {
   const base = prev ?? createDefaultProgress(wordObj.wordId, zone);
   const snapshot = {
@@ -121,6 +113,7 @@ export function computeNextWordProgress(
       lastReviewedAt: now,
       nextReviewAt: now + 1 * DAY_MS,
       status: 'learning',
+      requeueDelay: undefined,
     };
   }
 
@@ -133,10 +126,11 @@ export function computeNextWordProgress(
       lastReviewedAt: now,
       nextReviewAt: now + 1 * DAY_MS,
       status: 'learning',
+      requeueDelay: undefined,
     };
   }
 
-  // 首次“认识”（masteryLevel=0）取第 0 档 +1 天，后续依次 2/4/7/15/30 天
+  // 选「认识」：直接计入统计页「已掌握」，并记录红/黄/绿点及加入日期
   const stepDays = REVIEW_STEP_DAYS[base.masteryLevel] ?? 30;
   const nextLevel = Math.min(5, base.masteryLevel + 1);
   return {
@@ -146,7 +140,10 @@ export function computeNextWordProgress(
     masteryLevel: nextLevel,
     lastReviewedAt: now,
     nextReviewAt: now + stepDays * DAY_MS,
-    status: nextLevel >= 5 ? 'mastered' : 'learning',
+    status: 'mastered',
+    masteryMark: sessionMark,
+    masteredAt: now,
+    requeueDelay: undefined,
   };
 }
 
@@ -158,6 +155,8 @@ export class LoopScheduler {
   private firstPassQueue: VocabWord[] = [];
   private pendingReviewPool: VocabWord[] = [];
 
+  /** 记录本轮每个词最严重的不熟记录（不认识=red > 模糊=yellow > 未出错=green） */
+  private sessionWorstMark = new Map<string, MasteryMark>();
   private conqueredIds = new Set<string>();
   private firstPassSeenCount = 0;
   private initialWeakCount = 0;
@@ -180,7 +179,10 @@ export class LoopScheduler {
   }
 
   /**
-   * 选词策略：按 REVIEW_RATIO (0.3) 混入跨天到期旧词 + 70% 新词（保留词根聚类相邻顺序）
+   * 选词策略：
+   * 1. 优先纳入本轮到期的手动回炉词 / 测试错词入列词（requeueDelay === 0），随机穿插进本轮
+   * 2. 按 REVIEW_RATIO (0.3) 混入跨天到期旧词
+   * 3. 其余按词根聚类乱序顺序补充新词
    */
   private selectSessionWords(
     zoneWords: VocabWord[],
@@ -190,8 +192,19 @@ export class LoopScheduler {
     const now = Date.now();
     const effectiveTarget = Math.min(Math.max(1, target), zoneWords.length);
 
+    // 1. 本轮立即到期的手动回炉词 / 错词本打勾入列词
+    const readyRequeued = shuffle(
+      zoneWords.filter((w) => {
+        const p = progressMap.get(w.wordId);
+        return p && p.requeueDelay === 0;
+      })
+    );
+
+    // 2. 跨天到期旧词（排除已在 readyRequeued 中的）
+    const requeuedSet = new Set(readyRequeued.map((w) => w.wordId));
     const dueReviewWords = zoneWords
       .filter((w) => {
+        if (requeuedSet.has(w.wordId)) return false;
         const p = progressMap.get(w.wordId);
         return p && p.status !== 'new' && p.nextReviewAt <= now;
       })
@@ -202,42 +215,60 @@ export class LoopScheduler {
         return pa.nextReviewAt - pb.nextReviewAt;
       });
 
-    // 新词保持原始 JSON 中的词根聚类相邻顺序，便于联想记忆
     const newWords = zoneWords.filter((w) => {
+      if (requeuedSet.has(w.wordId)) return false;
       const p = progressMap.get(w.wordId);
       return !p || p.status === 'new';
     });
 
     const learningRest = zoneWords.filter((w) => {
+      if (requeuedSet.has(w.wordId)) return false;
       const p = progressMap.get(w.wordId);
       return p && p.status === 'learning' && p.nextReviewAt > now;
     });
+
     const masteredRest = zoneWords.filter((w) => {
+      if (requeuedSet.has(w.wordId)) return false;
       const p = progressMap.get(w.wordId);
       return p && p.status === 'mastered' && p.nextReviewAt > now;
     });
 
     const desiredReviewCount = Math.round(effectiveTarget * REVIEW_RATIO);
-    const chosenReviews = dueReviewWords.slice(0, desiredReviewCount);
-    const chosenIds = new Set(chosenReviews.map((w) => w.wordId));
+    const chosenRequeued = readyRequeued.slice(0, effectiveTarget);
+    const chosenReviews = dueReviewWords.slice(
+      0,
+      Math.max(0, desiredReviewCount - chosenRequeued.length)
+    );
+    const chosenIds = new Set([
+      ...chosenRequeued.map((w) => w.wordId),
+      ...chosenReviews.map((w) => w.wordId),
+    ]);
 
     const pool = [
       ...newWords,
-      ...dueReviewWords.slice(desiredReviewCount),
+      ...dueReviewWords.slice(chosenReviews.length),
       ...learningRest,
       ...masteredRest,
     ];
-    const chosenOthers: VocabWord[] = [];
+    const chosenNew: VocabWord[] = [];
     for (const w of pool) {
-      if (chosenReviews.length + chosenOthers.length >= effectiveTarget) break;
+      if (chosenRequeued.length + chosenReviews.length + chosenNew.length >= effectiveTarget) {
+        break;
+      }
       if (!chosenIds.has(w.wordId)) {
         chosenIds.add(w.wordId);
-        chosenOthers.push(w);
+        chosenNew.push(w);
       }
     }
 
-    // 先过跨天到期旧词，再顺滑进入同词根聚类新词（不打散同根词簇）
-    return [...chosenReviews, ...chosenOthers].slice(0, effectiveTarget);
+    // 将手动回炉词随机穿插到新词流中，避免扎堆在最开头
+    const merged = [...chosenReviews, ...chosenNew];
+    for (const rw of chosenRequeued) {
+      const idx = Math.floor(Math.random() * (merged.length + 1));
+      merged.splice(idx, 0, rw);
+    }
+
+    return merged.slice(0, effectiveTarget);
   }
 
   private getActiveQueue(): VocabWord[] {
@@ -257,9 +288,11 @@ export class LoopScheduler {
     return q.slice(1, 1 + count);
   }
 
-  /**
-   * 从 `review_transition` 过渡态正式进入阶段二：打乱待抽查池并开始统一抽查
-   */
+  /** 获取该词在本轮中的掌握来源标记（用于落盘红/黄/绿点） */
+  public getSessionMarkForWord(wordId: string): MasteryMark {
+    return this.sessionWorstMark.get(wordId) ?? 'green';
+  }
+
   public startUnifiedReview(): void {
     if (this.phase !== 'review_transition') return;
     if (this.pendingReviewPool.length === 0) {
@@ -284,15 +317,14 @@ export class LoopScheduler {
     };
   }
 
-  /**
-   * 提交当前单词评分：
-   * - 阶段一（first_pass）：
-   *   - 认识：计入 conqueredIds（进度 +1），不再出现
-   *   - 模糊/不认识：不计入进度，悄悄收入 pendingReviewPool，直接下一个词
-   * - 阶段二（unified_review）：
-   *   - 认识：移出抽查池并计入 conqueredIds（进度 +1）
-   *   - 模糊/不认识：放回抽查池末尾，等其他生词过完后再出现
-   */
+  private recordWorstMark(wordId: string, rating: RatingType): void {
+    if (rating === 'unknown') {
+      this.sessionWorstMark.set(wordId, 'red');
+    } else if (rating === 'fuzzy' && this.sessionWorstMark.get(wordId) !== 'red') {
+      this.sessionWorstMark.set(wordId, 'yellow');
+    }
+  }
+
   public submitRating(rating: RatingType): VocabWord | null {
     if (this.phase === 'first_pass') {
       const current = this.firstPassQueue.shift();
@@ -300,6 +332,7 @@ export class LoopScheduler {
 
       this.firstPassSeenCount += 1;
       this.stats[rating] += 1;
+      this.recordWorstMark(current.wordId, rating);
 
       if (rating === 'known') {
         this.conqueredIds.add(current.wordId);
@@ -320,11 +353,11 @@ export class LoopScheduler {
       if (!current) return null;
 
       this.stats[rating] += 1;
+      this.recordWorstMark(current.wordId, rating);
 
       if (rating === 'known') {
         this.conqueredIds.add(current.wordId);
       } else {
-        // 仍不会或模糊：放回当前抽查池末尾，避免连续压迫复现
         this.pendingReviewPool.push(current);
       }
 

@@ -14,10 +14,11 @@ import {
   AlertCircle,
   ArrowRight,
   GitBranch,
+  Lightbulb,
 } from 'lucide-react';
 import type { AppSettings, RatingType, VocabWord, ZoneId } from '../types/vocab';
 import { getZoneMeta, loadZoneWords } from '../data/vocabRegistry';
-import { db } from '../db/database';
+import { db, tickZoneRequeueDelays } from '../db/database';
 import {
   LoopScheduler,
   PHASE_META_MAP,
@@ -78,7 +79,6 @@ export const StudySession: React.FC<StudySessionProps> = ({
     };
   }, []);
 
-  // 按需懒加载该分区词库并初始化 V4 两阶段调度器
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -105,6 +105,10 @@ export const StudySession: React.FC<StudySessionProps> = ({
           progressMap,
           settings.sessionTarget
         );
+        // 推进尚未到本轮的手动回炉词倒计时（如 delay=1 -> 0，下轮自然浮现）
+        await tickZoneRequeueDelays(zone);
+        if (cancelled) return;
+
         schedulerRef.current = scheduler;
         sessionStartedAtRef.current = Date.now();
         loggedCompletionRef.current = false;
@@ -126,7 +130,6 @@ export const StudySession: React.FC<StudySessionProps> = ({
     };
   }, [zone, settings.sessionTarget, sessionRun]);
 
-  // 倒计时器（仅在刷词或抽查阶段走表）
   useEffect(() => {
     if (
       timerPaused ||
@@ -144,7 +147,6 @@ export const StudySession: React.FC<StudySessionProps> = ({
 
   const currentWord = snapshot?.currentWord ?? null;
 
-  // 构建同词根索引（供展开释义时显示「同根词簇」联想提示）
   const rootGroupIndex = useMemo(() => {
     const map = new Map<string, string[]>();
     for (const w of zoneWordPool) {
@@ -211,8 +213,16 @@ export const StudySession: React.FC<StudySessionProps> = ({
       const ratedWord = scheduler.submitRating(rating);
       if (!ratedWord) return;
 
+      const sessionMark = scheduler.getSessionMarkForWord(ratedWord.wordId);
       const prev = await db.wordProgress.get(ratedWord.wordId);
-      const nextProgress = computeNextWordProgress(prev, ratedWord, zone, rating);
+      const nextProgress = computeNextWordProgress(
+        prev,
+        ratedWord,
+        zone,
+        rating,
+        Date.now(),
+        sessionMark
+      );
       await db.wordProgress.put(nextProgress);
 
       setRevealed(false);
@@ -331,7 +341,6 @@ export const StudySession: React.FC<StudySessionProps> = ({
     );
   }
 
-  // -------------------- 首轮完成 -> 统一抽查过渡卡 --------------------
   if (snapshot.phase === 'review_transition') {
     return (
       <div className="max-w-lg mx-auto py-8 space-y-5">
@@ -352,7 +361,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
               开始统一抽查本轮 {snapshot.pendingReviewCount} 个生词
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              首轮已直接攻克 {snapshot.conqueredCount}/{snapshot.sessionTotalWords} 词。接下来打乱集中抽查剩余生词，答对即移出，答错会放到末尾稍后再来，轻松清零。
+              首轮已直接攻克 {snapshot.conqueredCount}/{snapshot.sessionTotalWords} 词（绿点记入已掌握）。接下来集中抽查剩余生词，答对后将按黄/红点记入统计页「已掌握」。
             </p>
           </div>
 
@@ -368,7 +377,6 @@ export const StudySession: React.FC<StudySessionProps> = ({
     );
   }
 
-  // -------------------- 本轮清零完成页 --------------------
   if (snapshot.phase === 'completed') {
     const usedSec = SESSION_DURATION_SEC - remainingSec;
     return (
@@ -382,7 +390,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
               {zoneMeta.shortName} · 本轮已全部攻克！
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              学习进度与遗忘曲线已自动保存至本地 IndexedDB。
+              本轮全部单词已按绿 / 黄 / 红点自动收录进「统计 → 已掌握」。
             </p>
           </div>
 
@@ -444,7 +452,6 @@ export const StudySession: React.FC<StudySessionProps> = ({
     : '';
   const hasExample = Boolean(currentWord?.example && currentWord.example.trim());
 
-  // 进度条以“本轮已攻克词数 / 目标总词数”为准
   const progressPercent =
     snapshot.sessionTotalWords > 0
       ? Math.min(
@@ -454,7 +461,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
       : 0;
 
   return (
-    <div className="max-w-lg mx-auto min-h-[calc(100dvh-2rem)] flex flex-col justify-between gap-4">
+    <div className="max-w-lg mx-auto min-h-[calc(100dvh-2rem)] flex flex-col justify-between gap-3.5">
       {/* 极简沉浸态顶部：返回 + 阶段胶囊 + 倒计时 */}
       <div className="space-y-2.5">
         <div className="flex items-center justify-between gap-2">
@@ -497,7 +504,6 @@ export const StudySession: React.FC<StudySessionProps> = ({
           </div>
         </div>
 
-        {/* 攻克进度条 */}
         <div className="space-y-1">
           <div className="h-1.5 w-full rounded-full bg-paper-200 dark:bg-slate-800 overflow-hidden">
             <div
@@ -507,11 +513,16 @@ export const StudySession: React.FC<StudySessionProps> = ({
           </div>
           <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
             <span>
-              已攻克 <strong className="font-mono text-sage-600 dark:text-sage-400">{snapshot.conqueredCount}</strong> / {snapshot.sessionTotalWords} 词
+              已攻克{' '}
+              <strong className="font-mono text-sage-600 dark:text-sage-400">
+                {snapshot.conqueredCount}
+              </strong>{' '}
+              / {snapshot.sessionTotalWords} 词
             </span>
             {snapshot.phase === 'first_pass' ? (
               <span>
-                首轮 {snapshot.firstPassSeenCount + 1}/{snapshot.sessionTotalWords} · 待抽查 {snapshot.pendingReviewCount}
+                首轮 {snapshot.firstPassSeenCount + 1}/{snapshot.sessionTotalWords} · 待抽查{' '}
+                {snapshot.pendingReviewCount}
               </span>
             ) : (
               <span>抽查池剩余 {snapshot.pendingReviewCount} 词</span>
@@ -520,122 +531,137 @@ export const StudySession: React.FC<StudySessionProps> = ({
         </div>
       </div>
 
-      {/* 主词卡 */}
+      {/* 主词卡：提示信息移至上方空白区，单词与释义紧凑居中，彻底消除上下大面积空洞 */}
       {currentWord && (
         <div
           onClick={() => setRevealed((v) => !v)}
-          className="flex-1 cursor-pointer rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 shadow-sm p-6 sm:p-8 flex flex-col justify-between min-h-[300px]"
+          className="flex-1 cursor-pointer rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 shadow-sm p-5 sm:p-7 flex flex-col justify-between"
         >
-          <div className="flex items-center justify-between text-[11px] text-slate-400 dark:text-slate-500">
-            <span className="font-mono">Lv.{currentWord.difficulty}</span>
-            <span>{revealed ? '点击隐藏释义' : '轻点卡片或按 Space 查看释义'}</span>
-          </div>
+          {/* 顶部提示区（填补原上方大片空白） */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between text-[11px] text-slate-400 dark:text-slate-500">
+              <span className="font-mono">Lv.{currentWord.difficulty}</span>
+              <span>{revealed ? '轻点卡片隐藏释义' : '轻点卡片查看释义'}</span>
+            </div>
 
-          <div className="py-5 text-center space-y-3.5">
-            <h2 className="text-4xl sm:text-5xl font-extrabold tracking-tight text-slate-900 dark:text-white break-words">
-              {currentWord.word}
-            </h2>
-
-            <div className="flex items-center justify-center">
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  audioPlayer.playWord(currentWord.word, true);
-                }}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-paper-100 dark:bg-slate-800 hover:bg-sage-50 dark:hover:bg-sage-700/30 text-slate-700 dark:text-slate-200 transition-colors"
-              >
-                <span className="text-[11px] font-semibold text-sage-600 dark:text-sage-400 uppercase">
-                  {settings.accent}
-                </span>
-                {activePhonetic ? (
-                  <span className="font-mono text-sm">{activePhonetic}</span>
-                ) : (
-                  <span className="text-xs text-slate-500">点击朗读</span>
-                )}
-
-                {isPlayingCurrentWord ? (
-                  <span className="flex items-end gap-0.5 h-3.5 w-3.5">
-                    <span className="w-0.5 h-full bg-sage-500 rounded-full animate-wave-1" />
-                    <span className="w-0.5 h-full bg-sage-500 rounded-full animate-wave-2" />
-                    <span className="w-0.5 h-full bg-sage-500 rounded-full animate-wave-3" />
-                  </span>
-                ) : (
-                  <Volume2 className="w-4 h-4 text-sage-600 dark:text-sage-400" />
-                )}
-
-                {isPlayingCurrentWord && audioState.activeTier && (
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-sage-100 dark:bg-sage-900 text-sage-700 dark:text-sage-300">
-                    {TIER_LABEL[audioState.activeTier]}
-                  </span>
-                )}
-              </button>
+            <div className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 border border-paper-200/70 dark:border-slate-800 px-3.5 py-2.5 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <Lightbulb className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+              <span>
+                {revealed
+                  ? '核对释义后点击下方按钮：认识直接记入「已掌握」'
+                  : snapshot.phase === 'first_pass'
+                  ? '先在脑中回想词义再翻面；不会或模糊将在首轮后统一抽查'
+                  : '统一抽查中：答对即移出抽查池并记入「已掌握」'}
+              </span>
             </div>
           </div>
 
-          {revealed ? (
-            <div className="pt-4 border-t border-paper-100 dark:border-slate-800 space-y-3">
-              <div className="text-center">
-                {currentWord.pos && (
-                  <span className="inline-block px-2 py-0.5 mr-1.5 rounded bg-sage-50 dark:bg-sage-900/50 text-sage-700 dark:text-sage-300 text-xs font-mono font-semibold">
-                    {currentWord.pos}
-                  </span>
-                )}
-                <span className="text-lg sm:text-xl font-bold text-slate-800 dark:text-slate-100">
-                  {currentWord.meaning}
-                </span>
-              </div>
+          {/* 中央核心区：英文单词 + 音标 + 释义紧凑排布 */}
+          <div className="my-auto py-6 text-center space-y-5">
+            <div className="space-y-3.5">
+              <h2 className="text-4xl sm:text-5xl font-extrabold tracking-tight text-slate-900 dark:text-white break-words">
+                {currentWord.word}
+              </h2>
 
-              {/* 同根词簇联想提示 */}
-              {rootSiblings.length >= 2 && (
-                <div className="rounded-xl bg-sage-50/70 dark:bg-sage-950/40 px-3 py-2 text-[11px] text-sage-800 dark:text-sage-300 flex items-center justify-center gap-1.5 flex-wrap">
-                  <GitBranch className="w-3.5 h-3.5 shrink-0" />
-                  <span className="font-semibold">同根词簇：</span>
-                  <span className="font-mono">{rootSiblings.join(' · ')}</span>
-                </div>
-              )}
-
-              {hasExample && (
-                <div
+              <div className="flex items-center justify-center">
+                <button
+                  type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    audioPlayer.playSentence(currentWord.example, true);
+                    audioPlayer.playWord(currentWord.word, true);
                   }}
-                  className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 border border-paper-200/80 dark:border-slate-800 p-3.5 flex items-start gap-2.5"
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-paper-100 dark:bg-slate-800 hover:bg-sage-50 dark:hover:bg-sage-700/30 text-slate-700 dark:text-slate-200 transition-colors"
                 >
-                  <div className="mt-0.5 shrink-0 text-sage-600 dark:text-sage-400">
-                    {isPlayingCurrentSentence ? (
-                      <span className="flex items-end gap-0.5 h-3.5 w-3.5">
-                        <span className="w-0.5 h-full bg-sage-500 rounded-full animate-wave-1" />
-                        <span className="w-0.5 h-full bg-sage-500 rounded-full animate-wave-2" />
-                        <span className="w-0.5 h-full bg-sage-500 rounded-full animate-wave-3" />
-                      </span>
-                    ) : (
-                      <Volume2 className="w-4 h-4" />
-                    )}
-                  </div>
-                  <div className="space-y-0.5 text-left">
-                    <p className="text-xs sm:text-sm font-medium text-slate-800 dark:text-slate-200 leading-relaxed">
-                      {currentWord.example}
-                    </p>
-                    {currentWord.exampleCn && (
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {currentWord.exampleCn}
-                      </p>
-                    )}
-                  </div>
+                  <span className="text-[11px] font-semibold text-sage-600 dark:text-sage-400 uppercase">
+                    {settings.accent}
+                  </span>
+                  {activePhonetic ? (
+                    <span className="font-mono text-sm">{activePhonetic}</span>
+                  ) : (
+                    <span className="text-xs text-slate-500">点击朗读</span>
+                  )}
+
+                  {isPlayingCurrentWord ? (
+                    <span className="flex items-end gap-0.5 h-3.5 w-3.5">
+                      <span className="w-0.5 h-full bg-sage-500 rounded-full animate-wave-1" />
+                      <span className="w-0.5 h-full bg-sage-500 rounded-full animate-wave-2" />
+                      <span className="w-0.5 h-full bg-sage-500 rounded-full animate-wave-3" />
+                    </span>
+                  ) : (
+                    <Volume2 className="w-4 h-4 text-sage-600 dark:text-sage-400" />
+                  )}
+
+                  {isPlayingCurrentWord && audioState.activeTier && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-sage-100 dark:bg-sage-900 text-sage-700 dark:text-sage-300">
+                      {TIER_LABEL[audioState.activeTier]}
+                    </span>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* 释义紧贴在单词与音标下方，避免孤零零沉在卡片底部 */}
+            {revealed && (
+              <div className="pt-5 border-t border-paper-100 dark:border-slate-800 space-y-3">
+                <div className="text-center">
+                  {currentWord.pos && (
+                    <span className="inline-block px-2 py-0.5 mr-1.5 rounded bg-sage-50 dark:bg-sage-900/50 text-sage-700 dark:text-sage-300 text-xs font-mono font-semibold">
+                      {currentWord.pos}
+                    </span>
+                  )}
+                  <span className="text-lg sm:text-xl font-bold text-slate-800 dark:text-slate-100">
+                    {currentWord.meaning}
+                  </span>
                 </div>
-              )}
-            </div>
-          ) : (
-            <div className="pt-3 text-center text-xs text-slate-400 dark:text-slate-500">
-              先回想中文释义，再翻面确认
-            </div>
-          )}
+
+                {rootSiblings.length >= 2 && (
+                  <div className="rounded-xl bg-sage-50/70 dark:bg-sage-950/40 px-3 py-2 text-[11px] text-sage-800 dark:text-sage-300 flex items-center justify-center gap-1.5 flex-wrap">
+                    <GitBranch className="w-3.5 h-3.5 shrink-0" />
+                    <span className="font-semibold">同根词簇：</span>
+                    <span className="font-mono">{rootSiblings.join(' · ')}</span>
+                  </div>
+                )}
+
+                {hasExample && (
+                  <div
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      audioPlayer.playSentence(currentWord.example, true);
+                    }}
+                    className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 border border-paper-200/80 dark:border-slate-800 p-3.5 flex items-start gap-2.5 text-left"
+                  >
+                    <div className="mt-0.5 shrink-0 text-sage-600 dark:text-sage-400">
+                      {isPlayingCurrentSentence ? (
+                        <span className="flex items-end gap-0.5 h-3.5 w-3.5">
+                          <span className="w-0.5 h-full bg-sage-500 rounded-full animate-wave-1" />
+                          <span className="w-0.5 h-full bg-sage-500 rounded-full animate-wave-2" />
+                          <span className="w-0.5 h-full bg-sage-500 rounded-full animate-wave-3" />
+                        </span>
+                      ) : (
+                        <Volume2 className="w-4 h-4" />
+                      )}
+                    </div>
+                    <div className="space-y-0.5">
+                      <p className="text-xs sm:text-sm font-medium text-slate-800 dark:text-slate-200 leading-relaxed">
+                        {currentWord.example}
+                      </p>
+                      {currentWord.exampleCn && (
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {currentWord.exampleCn}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="h-1" />
         </div>
       )}
 
-      {/* 底部大拇指友好三档反馈按钮 */}
+      {/* 底部三档大拇指按钮 */}
       <div className="space-y-2 pb-1 safe-bottom">
         <div className="grid grid-cols-3 gap-2.5">
           <button
