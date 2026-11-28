@@ -116,6 +116,13 @@ export const App: React.FC = () => {
           <SettingsView
             settings={settings}
             onUpdateSettings={handleUpdateSettings}
+            onAccountReset={() => {
+              audioPlayer.stopAll();
+              setSettings(DEFAULT_SETTINGS);
+              setActiveZone(null);
+              setTestImmersive(false);
+              setActiveTab('study');
+            }}
           />
         )}
       </main>

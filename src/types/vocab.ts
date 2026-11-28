@@ -126,6 +126,15 @@ export interface VocabTestLog {
     coveragePercent: number;
   }>;
   wrongWordIds: string[];
+  wrongWords?: Array<{
+    wordId: string;
+    zone: ZoneId;
+    word: string;
+    pos: string;
+    meaning: string;
+    phoneticUS: string;
+    phoneticUK: string;
+  }>;
 }
 
 export interface AppSettings {

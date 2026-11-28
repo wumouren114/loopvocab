@@ -122,14 +122,91 @@ export async function resolveTestWrongWordToStudy(wordId: string): Promise<void>
 export async function requeueMasteredWordForReview(wordId: string): Promise<number> {
   const prev = await db.wordProgress.get(wordId);
   if (!prev) return 0;
-  // 随机落在下一轮（delay=0）或下下轮（delay=1），跨度紧凑不过长
+  // 回炉后直接从「已掌握」清除（status 变为 learning，已掌握数量同步减少），随机排入下一轮或下下轮
   const delay = Math.random() < 0.6 ? 0 : 1;
   await db.wordProgress.put({
     ...prev,
+    status: 'learning',
+    masteredAt: undefined,
     requeueDelay: delay,
     nextReviewAt: Date.now(),
   });
   return delay;
+}
+
+/**
+ * 一键批量回炉已掌握单词：全部移出「已掌握」，随机打散加入下一轮或下下轮背诵任务
+ */
+export async function requeueMasteredWordsBatch(wordIds: string[]): Promise<number> {
+  if (wordIds.length === 0) return 0;
+  const list = await db.wordProgress.bulkGet(wordIds);
+  const now = Date.now();
+  const updates: WordProgress[] = [];
+  for (const prev of list) {
+    if (!prev) continue;
+    updates.push({
+      ...prev,
+      status: 'learning',
+      masteredAt: undefined,
+      requeueDelay: Math.random() < 0.6 ? 0 : 1,
+      nextReviewAt: now,
+    });
+  }
+  if (updates.length > 0) {
+    await db.wordProgress.bulkPut(updates);
+  }
+  return updates.length;
+}
+
+/**
+ * 一键批量清除测试错词本中的单词，并全部提前加入对应背诵区下一轮任务
+ */
+export async function resolveTestWrongWordsBatch(wordIds: string[]): Promise<number> {
+  if (wordIds.length === 0) return 0;
+  const list = await db.wordProgress.bulkGet(wordIds);
+  const now = Date.now();
+  const updates: WordProgress[] = [];
+  for (const prev of list) {
+    if (!prev) continue;
+    updates.push({
+      ...prev,
+      inTestWrongBook: false,
+      status: 'learning',
+      requeueDelay: 0,
+      nextReviewAt: now,
+      lastReviewedAt: now,
+    });
+  }
+  if (updates.length > 0) {
+    await db.wordProgress.bulkPut(updates);
+  }
+  return updates.length;
+}
+
+/**
+ * 账号初始化：彻底清空全部本地学习进度、日志、测评记录与自定义词库，恢复为全新未使用状态
+ */
+export async function resetAllAccountData(): Promise<void> {
+  await db.transaction(
+    'rw',
+    db.wordProgress,
+    db.studyLogs,
+    db.testLogs,
+    db.customZones,
+    async () => {
+      await Promise.all([
+        db.wordProgress.clear(),
+        db.studyLogs.clear(),
+        db.testLogs.clear(),
+        db.customZones.clear(),
+      ]);
+    }
+  );
+  try {
+    localStorage.removeItem('loopvocab_settings_v1');
+  } catch {
+    // 忽略隐私模式异常
+  }
 }
 
 /**

@@ -9,6 +9,7 @@ import {
   Upload,
   FolderPlus,
   Trash2,
+  AlertTriangle,
 } from 'lucide-react';
 import type { AppSettings, CustomZoneId, SpeechRate } from '../types/vocab';
 import {
@@ -17,11 +18,13 @@ import {
   exportBackupJSON,
   importBackupJSON,
   importCustomVocabZone,
+  resetAllAccountData,
 } from '../db/database';
 
 interface SettingsViewProps {
   settings: AppSettings;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  onAccountReset: () => void;
 }
 
 const RATES: SpeechRate[] = [0.8, 1.0, 1.2];
@@ -33,7 +36,10 @@ const RATES: SpeechRate[] = [0.8, 1.0, 1.2];
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   onUpdateSettings,
+  onAccountReset,
 }) => {
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const customVocabInputRef = useRef<HTMLInputElement | null>(null);
   const [customZoneName, setCustomZoneName] = useState('');
@@ -341,6 +347,66 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         )}
       </section>
+
+      {/* 账号初始化（二次确认恢复全新状态） */}
+      <section className="rounded-2xl bg-white dark:bg-slate-900 border border-rose-200/80 dark:border-rose-900/60 p-4 shadow-sm space-y-2.5">
+        <div className="flex items-center gap-1.5 text-sm font-semibold text-rose-600 dark:text-rose-400">
+          <AlertTriangle className="w-4 h-4" />
+          账号初始化
+        </div>
+        <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+          清空所有已掌握单词、学习打卡记录、测评历史、错词本与自定义词库，恢复为全新未使用状态。
+        </p>
+        <button
+          type="button"
+          onClick={() => setConfirmResetOpen(true)}
+          className="w-full py-2.5 px-3 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 dark:hover:bg-rose-950 text-rose-700 dark:text-rose-300 text-xs font-semibold transition-colors"
+        >
+          初始化账号（恢复出厂状态）
+        </button>
+      </section>
+
+      {/* 二次确认弹窗 */}
+      {confirmResetOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
+          <div className="w-full max-w-sm rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-6 shadow-xl space-y-4">
+            <div className="flex items-center gap-2 text-base font-bold text-rose-600 dark:text-rose-400">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              确定要初始化账号吗？
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              此操作不可撤销：将永久清空全部背词进度、已掌握清单、热力图打卡、词汇量测试报告、错词本及自定义词库，并将设置恢复默认。建议先在上方导出 JSON 备份。
+            </p>
+            <div className="grid grid-cols-2 gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={resetting}
+                onClick={() => setConfirmResetOpen(false)}
+                className="py-2.5 rounded-xl border border-paper-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={resetting}
+                onClick={async () => {
+                  setResetting(true);
+                  try {
+                    await resetAllAccountData();
+                    setConfirmResetOpen(false);
+                    onAccountReset();
+                  } finally {
+                    setResetting(false);
+                  }
+                }}
+                className="py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold disabled:opacity-60"
+              >
+                {resetting ? '正在初始化...' : '确定初始化'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

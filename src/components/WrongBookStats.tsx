@@ -3,8 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import {
   Volume2,
   CheckCircle2,
-  Check,
-  Plus,
+  RotateCcw,
   BookMarked,
   Award,
   Search,
@@ -14,11 +13,16 @@ import {
   ArrowLeft,
   ArrowRight,
   Calendar,
+  AlertCircle,
+  PlusCircle,
 } from 'lucide-react';
 import {
   db,
+  enqueueWordsToZone,
   requeueMasteredWordForReview,
+  requeueMasteredWordsBatch,
   resolveTestWrongWordToStudy,
+  resolveTestWrongWordsBatch,
 } from '../db/database';
 import {
   BUILTIN_ZONE_LIST,
@@ -52,25 +56,18 @@ const MARK_DOT_STYLE: Record<MasteryMark, { dot: string; label: string }> = {
   red: { dot: 'bg-rose-500', label: '不会后掌握' },
 };
 
-/**
- * V4.1 统计页（严格对齐草图布局）：
- * 顶部 2 个可点击卡片：「已掌握（点开看红/黄/绿点清单 + 筛选 + 手动加号回炉）」 & 「估算词汇量（点开看上次测评或引导去测）」
- * 中部：「近 28 天学习热力图」
- * 底部：「错词本」（仅记录测试模式不会的词，点击对号清除并提前加入对应背诵任务）
- */
 export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
   settings,
   onGoToTest,
 }) => {
   const [subView, setSubView] = useState<StatsSubView>('overview');
   const [toast, setToast] = useState<string | null>(null);
+  const [reportEnqueued, setReportEnqueued] = useState(false);
 
-  // 错词本筛选与分页
   const [wrongZone, setWrongZone] = useState<ZoneId | 'all'>('all');
   const [wrongSearch, setWrongSearch] = useState('');
   const [wrongPage, setWrongPage] = useState(1);
 
-  // 已掌握详情筛选与分页
   const [markFilter, setMarkFilter] = useState<MasteryMark | 'all'>('all');
   const [dateFilter, setDateFilter] = useState<string>('all');
   const [masteredSearch, setMasteredSearch] = useState('');
@@ -90,7 +87,6 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
     window.setTimeout(() => setToast(null), 2800);
   };
 
-  // 按需补齐旧记录缺少的词条快照
   useEffect(() => {
     const missingZones = new Set<ZoneId>();
     for (const p of wordProgress) {
@@ -122,7 +118,29 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
 
   const latestTestLog = testLogs[0] ?? null;
 
-  // 所有已掌握词条（按加入日期降序）
+  // 解析最近一次测评的错词列表（兼容老日志只有 wrongWordIds 的情况）
+  const latestReportWrongWords = useMemo(() => {
+    if (!latestTestLog) return [];
+    if (latestTestLog.wrongWords && latestTestLog.wrongWords.length > 0) {
+      return latestTestLog.wrongWords;
+    }
+    const progressMap = new Map(wordProgress.map((p) => [p.wordId, p]));
+    return (latestTestLog.wrongWordIds ?? []).map((id) => {
+      const p = progressMap.get(id);
+      const zone = (p?.zone ?? id.split('_')[0] ?? 'cet4') as ZoneId;
+      const cached = hydratedWords[id] ?? findCachedWordById(id, zone);
+      return {
+        wordId: id,
+        zone,
+        word: p?.word ?? cached?.word ?? id.replace(/^[^_]+_/, ''),
+        pos: p?.pos ?? cached?.pos ?? '',
+        meaning: p?.meaning ?? cached?.meaning ?? '',
+        phoneticUS: p?.phoneticUS ?? cached?.phoneticUS ?? '',
+        phoneticUK: p?.phoneticUK ?? cached?.phoneticUK ?? '',
+      };
+    });
+  }, [latestTestLog, wordProgress, hydratedWords]);
+
   const masteredList = useMemo(() => {
     return wordProgress
       .filter((p) => p.status === 'mastered')
@@ -190,7 +208,6 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
     setMasteredPage(1);
   }, [markFilter, dateFilter, masteredSearch]);
 
-  // 错词本：仅记录测试模式中不会/答错的词（inTestWrongBook === true）
   const filteredTestWrongWords = useMemo(() => {
     const q = wrongSearch.trim().toLowerCase();
     return wordProgress
@@ -228,7 +245,6 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
     setWrongPage(1);
   }, [wrongZone, wrongSearch]);
 
-  // 近 28 天学习热力图
   const heatmapCells = useMemo(() => {
     const countByDay = new Map<string, number>();
     for (const log of studyLogs) {
@@ -253,18 +269,41 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
   const handleRequeueMastered = async (wordId: string, wordText: string) => {
     const delay = await requeueMasteredWordForReview(wordId);
     showToast(
-      `「${wordText}」已乱序加入${delay === 0 ? '下一轮' : '下下轮'}背诵任务，答对即可转绿`
+      `「${wordText}」已移出已掌握并加入${delay === 0 ? '下一轮' : '下下轮'}背诵任务`
     );
+  };
+
+  const handleRequeueAllMastered = async () => {
+    if (filteredMastered.length === 0) return;
+    const count = await requeueMasteredWordsBatch(
+      filteredMastered.map((m) => m.progress.wordId)
+    );
+    showToast(`已一键回炉 ${count} 词，已从已掌握移出并随机排入近期背诵`);
   };
 
   const handleResolveWrongWord = async (wordId: string, wordText: string, zone: ZoneId) => {
     await resolveTestWrongWordToStudy(wordId);
     const zName = getZoneMeta(zone, customZones).shortName;
-    showToast(`已清除「${wordText}」，并提前加入「${zName}」背诵任务`);
+    showToast(`已将「${wordText}」移出错词本，并提前加入「${zName}」背诵任务`);
+  };
+
+  const handleResolveAllWrongWords = async () => {
+    if (filteredTestWrongWords.length === 0) return;
+    const count = await resolveTestWrongWordsBatch(
+      filteredTestWrongWords.map((w) => w.progress.wordId)
+    );
+    showToast(`已将 ${count} 个错词一键加入对应备考区学习任务`);
+  };
+
+  const handleEnqueueLatestReportWrongWords = async () => {
+    if (latestReportWrongWords.length === 0) return;
+    await enqueueWordsToZone(latestReportWrongWords);
+    setReportEnqueued(true);
+    showToast(`已将本次测试 ${latestReportWrongWords.length} 个错词加入对应备考区`);
   };
 
   // ==========================================================================
-  // 子视图 A：已掌握单词详情页（红/黄/绿点 + 日期排序 + 标记/日期筛选 + 手动「+」回炉）
+  // 子视图 A：已掌握单词详情页（↺ 回炉即移出已掌握 + 一键回炉）
   // ==========================================================================
   if (subView === 'mastered_detail') {
     return (
@@ -277,7 +316,7 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
             <ArrowLeft className="w-4 h-4" /> 返回统计
           </button>
           <span className="text-xs font-mono text-sage-600 dark:text-sage-400 font-semibold">
-            共 {masteredList.length} 词
+            当前已掌握 {masteredList.length} 词
           </span>
         </div>
 
@@ -292,7 +331,14 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
             <h1 className="text-base font-bold text-slate-900 dark:text-white">
               已掌握单词清单
             </h1>
-            <span className="text-[11px] text-slate-400">点「+」可重新回炉转绿</span>
+            {filteredMastered.length > 0 && (
+              <button
+                onClick={handleRequeueAllMastered}
+                className="px-2.5 py-1.5 rounded-xl bg-sage-600 hover:bg-sage-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 shrink-0"
+              >
+                <RotateCcw className="w-3 h-3" /> 一键回炉 ({filteredMastered.length})
+              </button>
+            )}
           </div>
 
           {/* 标记筛选胶囊 */}
@@ -323,7 +369,6 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
             ))}
           </div>
 
-          {/* 日期筛选 + 关键词搜索 */}
           <div className="grid grid-cols-2 gap-2">
             <div className="relative">
               <Calendar className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -364,7 +409,6 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
                     settings.accent === 'us'
                       ? item.phoneticUS || item.phoneticUK
                       : item.phoneticUK || item.phoneticUS;
-                  const isQueued = typeof item.progress.requeueDelay === 'number';
 
                   return (
                     <div
@@ -388,11 +432,6 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
                           <span className="text-[10px] font-mono text-slate-400">
                             {item.dateKey}
                           </span>
-                          {isQueued && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/60 text-sky-600 dark:text-sky-300">
-                              已排入回炉
-                            </span>
-                          )}
                         </div>
                         {item.meaningText && (
                           <div className="text-xs text-slate-600 dark:text-slate-300 truncate pl-4">
@@ -418,14 +457,10 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
                           onClick={() =>
                             handleRequeueMastered(item.progress.wordId, item.wordText)
                           }
-                          className={`p-2 rounded-xl border transition-colors ${
-                            isQueued
-                              ? 'border-sky-300 bg-sky-50 text-sky-600 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-300'
-                              : 'border-paper-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-sage-500 hover:text-sage-600'
-                          }`}
-                          title="乱序加入近期背诵任务（答对可转绿）"
+                          className="p-2 rounded-xl border border-paper-200 dark:border-slate-700 text-amber-600 dark:text-amber-400 hover:border-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/40 transition-colors"
+                          title="回炉重背（从已掌握移出并乱序加入近期背诵）"
                         >
-                          <Plus className="w-3.5 h-3.5" />
+                          <RotateCcw className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </div>
@@ -466,17 +501,37 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
   }
 
   // ==========================================================================
-  // 子视图 B：估算词汇量详情页（展示上次测评完整结果 / 未测试则引导前往测试）
+  // 子视图 B：估算词汇量详情页（完全对齐图二完整报告样式，仅展示最新一次测评）
   // ==========================================================================
   if (subView === 'vocab_report') {
+    const confidenceStyle =
+      latestTestLog?.confidenceLabel === '高可信'
+        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+        : latestTestLog?.confidenceLabel === '较可信'
+        ? 'bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300'
+        : 'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300';
+
     return (
       <div className="max-w-lg mx-auto space-y-4">
-        <button
-          onClick={() => setSubView('overview')}
-          className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-700 dark:text-slate-200"
-        >
-          <ArrowLeft className="w-4 h-4" /> 返回统计
-        </button>
+        <div className="flex items-center justify-between">
+          <button
+            onClick={() => setSubView('overview')}
+            className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-700 dark:text-slate-200"
+          >
+            <ArrowLeft className="w-4 h-4" /> 返回统计
+          </button>
+          {latestTestLog && (
+            <span className="text-[11px] font-mono text-slate-400">
+              最新测评 · {toLocalDateKey(latestTestLog.testedAt)}
+            </span>
+          )}
+        </div>
+
+        {toast && (
+          <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 px-3.5 py-2 text-xs font-medium text-emerald-800 dark:text-emerald-200">
+            {toast}
+          </div>
+        )}
 
         {!latestTestLog ? (
           <div className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-8 shadow-sm text-center space-y-5">
@@ -488,7 +543,7 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
                 你还没有做过词汇量测试
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                先去做一次三关自适应词汇量测评吧，测完后这里会自动保存你的词汇量、三关表现与各考纲覆盖率。
+                先去做一次三关自适应词汇量测评吧，测完后这里会自动保留你最新一次的完整报告与错词清单。
               </p>
             </div>
             <button
@@ -499,102 +554,176 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
             </button>
           </div>
         ) : (
-          <div className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-5 shadow-sm space-y-5">
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-sage-600 dark:text-sage-400">
-                  最近一次测评结果
-                </span>
-                <span className="text-[11px] font-mono text-slate-400">
-                  {toLocalDateKey(latestTestLog.testedAt)}
-                </span>
+          <>
+            {/* 上半卡：与图二一致的三关严谨词汇量报告卡 */}
+            <section className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-5 shadow-sm space-y-5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[11px] font-semibold text-sage-600 dark:text-sage-400">
+                      三关严谨词汇量报告
+                    </span>
+                    {latestTestLog.levelLabel && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-sage-50 text-sage-700 dark:bg-sage-900/50 dark:text-sage-300">
+                        {latestTestLog.levelLabel}
+                      </span>
+                    )}
+                    {latestTestLog.confidenceLabel && (
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${confidenceStyle}`}
+                      >
+                        {latestTestLog.confidenceLabel}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-baseline gap-2">
+                    <span className="text-4xl font-extrabold font-mono text-slate-900 dark:text-white">
+                      {latestTestLog.estimatedVocab.toLocaleString()}
+                    </span>
+                    <span className="text-xs text-slate-500">
+                      词（答对 {latestTestLog.correctCount}/{latestTestLog.totalQuestions}）
+                    </span>
+                  </div>
+                  {latestTestLog.guessingPenaltyNote && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {latestTestLog.guessingPenaltyNote}
+                    </p>
+                  )}
+                </div>
+
+                <button
+                  onClick={onGoToTest}
+                  className="p-2.5 rounded-xl border border-paper-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 shrink-0"
+                  title="重新测试"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                </button>
               </div>
-              <div className="flex items-baseline gap-2.5 flex-wrap">
-                <span className="text-4xl font-extrabold font-mono text-slate-900 dark:text-white">
-                  {latestTestLog.estimatedVocab.toLocaleString()}
-                </span>
-                <span className="text-xs text-slate-500">
-                  词（答对 {latestTestLog.correctCount}/{latestTestLog.totalQuestions}）
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5 flex-wrap">
-                {latestTestLog.levelLabel && (
-                  <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sage-50 text-sage-700 dark:bg-sage-900/50 dark:text-sage-300">
-                    {latestTestLog.levelLabel}
-                  </span>
-                )}
-                {latestTestLog.confidenceLabel && (
-                  <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
-                    {latestTestLog.confidenceLabel}
-                  </span>
-                )}
-              </div>
-              {latestTestLog.guessingPenaltyNote && (
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1">
-                  {latestTestLog.guessingPenaltyNote}
-                </p>
+
+              {latestTestLog.stageSummaries && latestTestLog.stageSummaries.length > 0 && (
+                <div className="grid grid-cols-3 gap-2">
+                  {latestTestLog.stageSummaries.map((st) => (
+                    <div
+                      key={st.stage}
+                      className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 border border-paper-200/80 dark:border-slate-800 p-3 text-center"
+                    >
+                      <div className="text-[10px] text-slate-500">第 {st.stage} 关</div>
+                      <div className="text-base font-bold font-mono text-slate-900 dark:text-white mt-0.5">
+                        {st.accuracyPercent}%
+                      </div>
+                      <div className="text-[10px] text-slate-400 font-mono">
+                        {st.correct}/{st.total} · {st.avgElapsedSec}s
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
-            </div>
 
-            {latestTestLog.stageSummaries && latestTestLog.stageSummaries.length > 0 && (
-              <div className="grid grid-cols-3 gap-2">
-                {latestTestLog.stageSummaries.map((st) => (
-                  <div
-                    key={st.stage}
-                    className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 border border-paper-200/80 dark:border-slate-800 p-3 text-center"
+              {latestTestLog.zoneCoverages && latestTestLog.zoneCoverages.length > 0 && (
+                <div className="grid grid-cols-2 gap-2.5">
+                  {latestTestLog.zoneCoverages.map((cov) => (
+                    <div
+                      key={cov.zone}
+                      className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 border border-paper-200/80 dark:border-slate-800 p-3 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-slate-800 dark:text-slate-200">
+                          {cov.shortName}
+                        </span>
+                        <span className="font-mono font-bold text-sage-600 dark:text-sage-400">
+                          {cov.coveragePercent}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-paper-200 dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-sage-500"
+                          style={{ width: `${cov.coveragePercent}%` }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* 下半卡：与图二一致的本次测试错词清单 */}
+            <section className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-5 shadow-sm space-y-4">
+              <div className="space-y-2">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <AlertCircle className="w-4 h-4 text-rose-500" />
+                  本次测试错词（{latestReportWrongWords.length} 个）
+                </h2>
+                {latestReportWrongWords.length > 0 && (
+                  <button
+                    onClick={handleEnqueueLatestReportWrongWords}
+                    disabled={reportEnqueued}
+                    className={`w-full py-2.5 px-4 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 ${
+                      reportEnqueued
+                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                        : 'bg-sage-600 hover:bg-sage-500 text-white'
+                    }`}
                   >
-                    <div className="text-[10px] text-slate-500">第 {st.stage} 关</div>
-                    <div className="text-base font-bold font-mono text-slate-900 dark:text-white mt-0.5">
-                      {st.accuracyPercent}%
-                    </div>
-                    <div className="text-[10px] text-slate-400 font-mono">
-                      {st.correct}/{st.total} · {st.avgElapsedSec}s
-                    </div>
-                  </div>
-                ))}
+                    {reportEnqueued ? (
+                      <>
+                        <CheckCircle2 className="w-4 h-4" /> 已全部提前加入对应备考区队列
+                      </>
+                    ) : (
+                      <>
+                        <PlusCircle className="w-4 h-4" /> 一键提前加入对应备考区背诵队列
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
-            )}
 
-            {latestTestLog.zoneCoverages && latestTestLog.zoneCoverages.length > 0 && (
-              <div className="grid grid-cols-2 gap-2.5">
-                {latestTestLog.zoneCoverages.map((cov) => (
-                  <div
-                    key={cov.zone}
-                    className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 border border-paper-200/80 dark:border-slate-800 p-3 space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-slate-800 dark:text-slate-200">
-                        {cov.shortName}
-                      </span>
-                      <span className="font-mono font-bold text-sage-600 dark:text-sage-400">
-                        {cov.coveragePercent}%
-                      </span>
+              {latestReportWrongWords.length === 0 ? (
+                <div className="py-6 text-center text-xs text-sage-600 dark:text-sage-400">
+                  本次测试 60 题全部答对，无错词记录！
+                </div>
+              ) : (
+                <div className="divide-y divide-paper-100 dark:divide-slate-800">
+                  {latestReportWrongWords.map((w) => (
+                    <div
+                      key={w.wordId}
+                      className="py-2.5 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-bold text-sm text-slate-900 dark:text-white">
+                            {w.word}
+                          </span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-paper-100 dark:bg-slate-800 text-slate-500">
+                            {getZoneMeta(w.zone, customZones).shortName}
+                          </span>
+                        </div>
+                        {w.meaning && (
+                          <div className="text-xs text-slate-600 dark:text-slate-300 truncate">
+                            {w.pos && (
+                              <span className="font-mono text-sage-600 mr-1">{w.pos}</span>
+                            )}
+                            {w.meaning}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        onClick={() => audioPlayer.playWord(w.word, true)}
+                        className="p-2 rounded-xl border border-paper-200 dark:border-slate-800 text-sage-600 dark:text-sage-400 shrink-0"
+                      >
+                        <Volume2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
-                    <div className="h-1.5 rounded-full bg-paper-200 dark:bg-slate-800 overflow-hidden">
-                      <div
-                        className="h-full rounded-full bg-sage-500"
-                        style={{ width: `${cov.coveragePercent}%` }}
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <button
-              onClick={onGoToTest}
-              className="w-full py-3 rounded-2xl bg-sage-600 hover:bg-sage-500 text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
-            >
-              再测一次 <ArrowRight className="w-4 h-4" />
-            </button>
-          </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </>
         )}
       </div>
     );
   }
 
   // ==========================================================================
-  // 主视图：严格对齐图三草图（顶部 2 卡 → 近 28 天热力图 → 测试错词本）
+  // 主视图：顶部 2 卡 → 近 28 天热力图 → 测试错词本（带 ↺ 单条与一键加入学习）
   // ==========================================================================
   return (
     <div className="max-w-lg mx-auto space-y-3.5">
@@ -604,7 +733,6 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
         </div>
       )}
 
-      {/* 顶部双卡片：已掌握（可点开） + 估算词汇量（可点开） */}
       <section className="grid grid-cols-2 gap-3">
         <button
           type="button"
@@ -638,7 +766,10 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
 
         <button
           type="button"
-          onClick={() => setSubView('vocab_report')}
+          onClick={() => {
+            setReportEnqueued(false);
+            setSubView('vocab_report');
+          }}
           className="text-left rounded-2xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-4 shadow-sm active:scale-[0.98] hover:border-indigo-400/70 transition-all space-y-2"
         >
           <div className="flex items-center justify-between text-xs text-slate-500">
@@ -651,12 +782,11 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
             {latestTestLog ? latestTestLog.estimatedVocab.toLocaleString() : '--'}
           </div>
           <div className="text-[10px] text-slate-400 truncate">
-            {latestTestLog ? latestTestLog.levelLabel ?? '点击查看上次测评' : '未测试 · 点此去测'}
+            {latestTestLog ? latestTestLog.levelLabel ?? '点击查看最新测评' : '未测试 · 点此去测'}
           </div>
         </button>
       </section>
 
-      {/* 中部：近 28 天学习热力图 */}
       <section className="rounded-2xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-4 shadow-sm space-y-2.5">
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
@@ -700,14 +830,21 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
         </div>
       </section>
 
-      {/* 下部：测试错词本（仅记录测试模式不会的词，点 ✓ 清除并提前加入背诵任务） */}
+      {/* 测试错词本：单条 ↺ 加入学习 + 一键加入学习 */}
       <section className="rounded-2xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-4 shadow-sm space-y-3">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
             <BookMarked className="w-4 h-4 text-sage-600 dark:text-sage-400" />
             错词本（{filteredTestWrongWords.length}）
           </h2>
-          <span className="text-[11px] text-slate-400">仅记测试错词 · 点 ✓ 提前入列</span>
+          {filteredTestWrongWords.length > 0 && (
+            <button
+              onClick={handleResolveAllWrongWords}
+              className="px-2.5 py-1.5 rounded-xl bg-sage-600 hover:bg-sage-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 shrink-0"
+            >
+              <RotateCcw className="w-3 h-3" /> 一键加入学习 ({filteredTestWrongWords.length})
+            </button>
+          )}
         </div>
 
         <div className="relative">
@@ -817,9 +954,9 @@ export const WrongBookStats: React.FC<WrongBookStatsProps> = ({
                             )
                           }
                           className="p-2 rounded-xl bg-sage-50 hover:bg-sage-100 dark:bg-sage-900/40 text-sage-700 dark:text-sage-300"
-                          title="清除错词并提前加入背诵任务"
+                          title="移出错词本并提前加入背诵任务"
                         >
-                          <Check className="w-4 h-4" />
+                          <RotateCcw className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </div>

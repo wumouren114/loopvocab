@@ -164,6 +164,15 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
               })),
               zoneCoverages: finalReport.zoneCoverages,
               wrongWordIds: finalReport.wrongWords.map((w) => w.wordId),
+              wrongWords: finalReport.wrongWords.map((w) => ({
+                wordId: w.wordId,
+                zone: w.zone,
+                word: w.word,
+                pos: w.pos,
+                meaning: w.meaning,
+                phoneticUS: w.phoneticUS,
+                phoneticUK: w.phoneticUK,
+              })),
             }),
             recordTestWrongWords(
               finalReport.wrongWords.map((w) => ({
@@ -258,80 +267,81 @@ export const VocabTestView: React.FC<VocabTestViewProps> = ({
     setEnqueuedCount(count);
   };
 
-  // -------------------- 阶段 1：紧凑一屏测评说明页（手机免下滑直接点“开始第一关测试”） --------------------
+  // -------------------- 阶段 1：全屏自适应测评首页（占满屏幕，无底部空洞） --------------------
   if (stage === 'intro') {
     return (
-      <div className="max-w-lg mx-auto py-1">
-        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-4 sm:p-6 shadow-sm space-y-4">
-          <div className="space-y-1.5">
-            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
-              <ShieldCheck className="w-3.5 h-3.5" /> 三关防虚高自适应词汇测评
-            </span>
-            <h1 className="text-xl font-bold text-slate-900 dark:text-white">
-              三关 × 20 词，精准测出真实词汇量
-            </h1>
-            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              共 {TEST_TOTAL_QUESTIONS} 题，内置四选一盲猜折减与第三关复核校准；不认识请直接点「完全不认识」，测试错词会自动记入统计页错词本。
-            </p>
-          </div>
+      <div className="max-w-lg mx-auto min-h-[calc(100dvh-5.75rem)] flex flex-col justify-between gap-3.5">
+        {/* 顶部主视觉横幅 */}
+        <section className="rounded-3xl bg-gradient-to-br from-sage-600 to-sage-700 dark:from-sage-700 dark:to-slate-900 text-white p-5 shadow-sm space-y-3">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-white/15 text-sage-50">
+            <ShieldCheck className="w-3.5 h-3.5" /> 三关防虚高自适应测评
+          </span>
+          <h1 className="text-2xl font-extrabold tracking-tight">
+            三关 × 20 词 · 测出真实词汇量
+          </h1>
+          <p className="text-xs text-sage-100/90 leading-relaxed">
+            共 {TEST_TOTAL_QUESTIONS} 题，内置四选一盲猜折减与第三关复核校准；不认识请直接点「完全不认识」，测试错词会自动收录至统计页错词本。
+          </p>
+        </section>
 
-          <div className="space-y-2">
-            {STAGE_CONFIGS.map((cfg) => (
-              <div
-                key={cfg.stage}
-                className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 px-3.5 py-2.5 border border-paper-200/80 dark:border-slate-800 flex items-start justify-between gap-2"
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                    {cfg.name}
-                  </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
-                    {cfg.description}
-                  </div>
+        {/* 中部三关递进卡片 */}
+        <section className="flex-1 flex flex-col justify-center gap-3">
+          {STAGE_CONFIGS.map((cfg) => (
+            <div
+              key={cfg.stage}
+              className="rounded-2xl bg-white dark:bg-slate-900 px-4 py-3.5 border border-paper-200/90 dark:border-slate-800 shadow-sm flex items-start justify-between gap-3"
+            >
+              <div className="min-w-0 space-y-1">
+                <div className="text-sm font-bold text-slate-900 dark:text-white">
+                  {cfg.name}
                 </div>
-                <span className="text-[11px] font-mono text-sage-600 dark:text-sage-400 font-semibold shrink-0">
-                  {cfg.questionCount}题·{cfg.timeLimitSec}s
-                </span>
+                <div className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  {cfg.description}
+                </div>
               </div>
-            ))}
-          </div>
+              <span className="px-2 py-1 rounded-lg bg-sage-50 dark:bg-sage-900/50 text-[11px] font-mono text-sage-700 dark:text-sage-300 font-semibold shrink-0">
+                {cfg.questionCount}题·{cfg.timeLimitSec}s
+              </span>
+            </div>
+          ))}
+        </section>
 
+        {/* 底部操作区：贴合大拇指热区 */}
+        <section className="space-y-3 pb-1">
           {loadError && (
             <div className="rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
               {loadError}
             </div>
           )}
 
-          <div className="space-y-3 pt-1 border-t border-paper-100 dark:border-slate-800">
-            <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={settings.autoPlay}
-                onChange={(e) =>
-                  onUpdateSettings({ autoPlay: e.target.checked })
-                }
-                className="w-4 h-4 rounded accent-sage-600"
-              />
-              出题自动播报单词读音（快捷键 R 重听）
-            </label>
+          <label className="flex items-center justify-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.autoPlay}
+              onChange={(e) =>
+                onUpdateSettings({ autoPlay: e.target.checked })
+              }
+              className="w-4 h-4 rounded accent-sage-600"
+            />
+            出题自动播报单词读音（快捷键 R 重听）
+          </label>
 
-            <button
-              disabled={starting}
-              onClick={startNewTest}
-              className="w-full py-3 rounded-2xl bg-sage-600 hover:bg-sage-500 active:scale-[0.99] disabled:opacity-60 text-white text-sm font-semibold shadow-sm transition-all inline-flex items-center justify-center gap-2"
-            >
-              {starting ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" /> 加载抽样词池...
-                </>
-              ) : (
-                <>
-                  <Play className="w-4 h-4 fill-current" /> 开始第一关测试
-                </>
-              )}
-            </button>
-          </div>
-        </div>
+          <button
+            disabled={starting}
+            onClick={startNewTest}
+            className="w-full py-3.5 rounded-2xl bg-sage-600 hover:bg-sage-500 active:scale-[0.99] disabled:opacity-60 text-white text-base font-semibold shadow-sm transition-all inline-flex items-center justify-center gap-2"
+          >
+            {starting ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" /> 加载抽样词池...
+              </>
+            ) : (
+              <>
+                <Play className="w-4 h-4 fill-current" /> 开始第一关测试
+              </>
+            )}
+          </button>
+        </section>
       </div>
     );
   }
