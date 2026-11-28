@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.zip
+*.log
+.DS_Store
+
+# 本地签名配置与密钥，绝不入库
+android/keystore/
+android/keystore.properties
+*.jks
+*.keystore

@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">单词记忆助手</string>
+    <string name="title_activity_main">单词记忆助手</string>
+    <string name="package_name">com.loopvocab.app</string>
+    <string name="custom_url_scheme">com.loopvocab.app</string>
+</resources>

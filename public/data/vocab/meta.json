@@ -1,0 +1,36 @@
+{
+  "generatedAt": "2026-11-28T06:40:58.888Z",
+  "totalWords": 20130,
+  "zones": {
+    "xiaoshengchu": {
+      "count": 819,
+      "difficulty": 1,
+      "source": "RealKai42/qwerty-learner (PEPXiaoXue 3~6)"
+    },
+    "zhongkao": {
+      "count": 1987,
+      "difficulty": 2,
+      "source": "KyleBing/english-vocabulary (1-初中-顺序.json)"
+    },
+    "gaokao": {
+      "count": 3743,
+      "difficulty": 3,
+      "source": "KyleBing/english-vocabulary (2-高中-顺序.json)"
+    },
+    "cet4": {
+      "count": 4544,
+      "difficulty": 4,
+      "source": "KyleBing/english-vocabulary (3-CET4-顺序.json)"
+    },
+    "cet6": {
+      "count": 3991,
+      "difficulty": 5,
+      "source": "KyleBing/english-vocabulary (4-CET6-顺序.json)"
+    },
+    "kaoyan": {
+      "count": 5046,
+      "difficulty": 6,
+      "source": "KyleBing/english-vocabulary (5-考研-顺序.json)"
+    }
+  }
+}
