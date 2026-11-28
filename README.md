@@ -1,5 +1,33 @@
 # LoopVocab · 20分钟大循环背词（全量考纲词库版）
 
+## 下载安装
+
+### Android（推荐）
+
+- **最新版本**：https://github.com/wumouren114/loopvocab/releases/latest
+- **APK 直链**：https://github.com/wumouren114/loopvocab/releases/download/v4.0.2/LoopVocab-v4.0.2.apk
+- 系统要求：Android 5.1（API 22）及以上
+
+安装步骤：
+
+1. 手机浏览器打开上面的链接，页面底部 **Assets** 区域点击 `LoopVocab-v4.0.2.apk`
+2. 下载完成后点击安装
+3. 系统提示「禁止安装未知应用」时，进入设置允许当前浏览器安装
+4. 返回继续安装，桌面出现「单词记忆助手」
+
+常见问题：
+
+- 微信内打开会被拦截，点右上角 `···` → 「在浏览器打开」
+- 小米提示「纯净模式」：设置 → 应用设置 → 关闭纯净模式
+- 提示「签名冲突」：手机上装过其他版本，先卸载旧版
+- 无法访问 GitHub：直接让对方发送 `单词记忆助手.apk` 文件（约 3.8 MB）
+
+### iOS
+
+APK 仅适用于 Android。iPhone 用户请使用网页版：Safari 打开应用地址 → 分享 → 「添加到主屏幕」。如需原生 App，需在 macOS + Xcode 中用 Capacitor 自行构建。
+
+---
+
 基于 **React + TypeScript + Vite + Tailwind CSS + Dexie.js (IndexedDB)** 开发的极简护眼背单词 Web 应用，现已内置 **20,131 词全量开源考纲词库（小升初 ~ 考研）** 并完成大词库懒加载性能优化。
 
 ## 核心特性
