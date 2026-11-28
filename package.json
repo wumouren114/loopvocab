@@ -1,7 +1,7 @@
 {
   "name": "loopvocab",
   "private": true,
-  "version": "2.0.0",
+  "version": "4.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,7 +9,9 @@
     "preview": "vite preview",
     "vocab:build": "node scripts/build_full_vocab.mjs",
     "android:sync": "npm run build && npx cap sync android",
-    "android:apk": "npm run android:sync && cd android && ./gradlew assembleDebug"
+    "android:apk": "npm run android:sync && cd android && ./gradlew assembleDebug",
+    "vocab:cluster": "node scripts/cluster_vocab.mjs",
+    "test:scheduler": "node scripts/test_loop_scheduler.mjs"
   },
   "dependencies": {
     "@capacitor/android": "^6.2.0",

@@ -41,6 +41,7 @@ export interface VocabWord {
   example: string; // 简短英文例句（缺省为空字符串）
   exampleCn: string; // 例句中文翻译（缺省为空字符串）
   difficulty: 1 | 2 | 3 | 4 | 5 | 6;
+  rootGroup?: string; // 词根聚类标识（多词词簇用于同根联想提示）
 }
 
 /**

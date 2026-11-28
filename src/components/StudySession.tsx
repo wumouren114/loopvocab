@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   ArrowLeft,
@@ -12,8 +12,10 @@ import {
   Keyboard,
   Loader2,
   AlertCircle,
+  ArrowRight,
+  GitBranch,
 } from 'lucide-react';
-import type { AppSettings, RatingType, ZoneId } from '../types/vocab';
+import type { AppSettings, RatingType, VocabWord, ZoneId } from '../types/vocab';
 import { getZoneMeta, loadZoneWords } from '../data/vocabRegistry';
 import { db } from '../db/database';
 import {
@@ -56,6 +58,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
 
   const customZones = useLiveQuery(() => db.customZones.toArray(), []) ?? [];
 
+  const [zoneWordPool, setZoneWordPool] = useState<VocabWord[]>([]);
   const [snapshot, setSnapshot] = useState<LoopSessionSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -75,7 +78,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
     };
   }, []);
 
-  // 按需懒加载该学习区全量词库（自动走内存缓存）并初始化大循环调度器
+  // 按需懒加载该分区词库并初始化 V4 两阶段调度器
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -94,6 +97,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
           setLoading(false);
           return;
         }
+        setZoneWordPool(zoneWords);
         const progressMap = new Map(progressList.map((p) => [p.wordId, p]));
         const scheduler = new LoopScheduler(
           zone,
@@ -122,8 +126,16 @@ export const StudySession: React.FC<StudySessionProps> = ({
     };
   }, [zone, settings.sessionTarget, sessionRun]);
 
+  // 倒计时器（仅在刷词或抽查阶段走表）
   useEffect(() => {
-    if (timerPaused || !snapshot || snapshot.phase === 'completed') return;
+    if (
+      timerPaused ||
+      !snapshot ||
+      snapshot.phase === 'completed' ||
+      snapshot.phase === 'review_transition'
+    ) {
+      return;
+    }
     const id = window.setInterval(() => {
       setRemainingSec((prev) => (prev > 0 ? prev - 1 : 0));
     }, 1000);
@@ -131,6 +143,26 @@ export const StudySession: React.FC<StudySessionProps> = ({
   }, [timerPaused, snapshot?.phase]);
 
   const currentWord = snapshot?.currentWord ?? null;
+
+  // 构建同词根索引（供展开释义时显示「同根词簇」联想提示）
+  const rootGroupIndex = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const w of zoneWordPool) {
+      if (!w.rootGroup) continue;
+      const list = map.get(w.rootGroup) ?? [];
+      if (list.length < 6 && !list.includes(w.word)) {
+        list.push(w.word);
+      }
+      map.set(w.rootGroup, list);
+    }
+    return map;
+  }, [zoneWordPool]);
+
+  const rootSiblings = useMemo(() => {
+    if (!currentWord?.rootGroup) return [];
+    const members = rootGroupIndex.get(currentWord.rootGroup) ?? [];
+    return members.length >= 2 ? members : [];
+  }, [currentWord?.rootGroup, rootGroupIndex]);
 
   useEffect(() => {
     if (!currentWord) return;
@@ -165,7 +197,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
       startedAt: sessionStartedAtRef.current,
       completedAt: now,
       durationSec,
-      wordsStudied: snapshot.coveredUniqueCount,
+      wordsStudied: snapshot.sessionTotalWords,
       unknownCount: snapshot.stats.unknown,
       fuzzyCount: snapshot.stats.fuzzy,
       knownCount: snapshot.stats.known,
@@ -189,6 +221,14 @@ export const StudySession: React.FC<StudySessionProps> = ({
     [zone]
   );
 
+  const handleStartUnifiedReview = useCallback(() => {
+    const scheduler = schedulerRef.current;
+    if (!scheduler) return;
+    scheduler.startUnifiedReview();
+    setRevealed(false);
+    setSnapshot(scheduler.getSnapshot());
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
@@ -197,7 +237,17 @@ export const StudySession: React.FC<StudySessionProps> = ({
       ) {
         return;
       }
-      if (!snapshot || snapshot.phase === 'completed' || !currentWord) return;
+      if (!snapshot) return;
+
+      if (snapshot.phase === 'review_transition') {
+        if (e.code === 'Space' || e.code === 'Enter') {
+          e.preventDefault();
+          handleStartUnifiedReview();
+        }
+        return;
+      }
+
+      if (snapshot.phase === 'completed' || !currentWord) return;
 
       if (e.code === 'Space') {
         e.preventDefault();
@@ -222,14 +272,13 @@ export const StudySession: React.FC<StudySessionProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [snapshot, currentWord, handleRate]);
+  }, [snapshot, currentWord, handleRate, handleStartUnifiedReview]);
 
   const zoneMeta = getZoneMeta(zone, customZones);
 
-  // 按需懒加载骨架屏
   if (loading) {
     return (
-      <div className="max-w-2xl mx-auto space-y-5">
+      <div className="max-w-lg mx-auto space-y-5 pt-2">
         <div className="flex items-center justify-between">
           <button
             onClick={onExit}
@@ -240,14 +289,13 @@ export const StudySession: React.FC<StudySessionProps> = ({
           </button>
           <span className="inline-flex items-center gap-2 text-xs text-sage-600 dark:text-sage-400 font-medium">
             <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            正在按需加载 {zoneMeta.name} 词库...
+            正在加载 {zoneMeta.shortName} 词库...
           </span>
         </div>
 
         <div className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-10 min-h-[340px] flex flex-col items-center justify-center gap-5 animate-pulse">
-          <div className="h-10 w-52 rounded-xl bg-paper-200 dark:bg-slate-800" />
-          <div className="h-8 w-36 rounded-full bg-paper-100 dark:bg-slate-800/80" />
-          <div className="h-4 w-64 rounded bg-paper-100 dark:bg-slate-800/60 mt-4" />
+          <div className="h-10 w-48 rounded-xl bg-paper-200 dark:bg-slate-800" />
+          <div className="h-8 w-32 rounded-full bg-paper-100 dark:bg-slate-800/80" />
         </div>
       </div>
     );
@@ -255,7 +303,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
 
   if (loadError || !snapshot) {
     return (
-      <div className="max-w-xl mx-auto py-12">
+      <div className="max-w-lg mx-auto py-12">
         <div className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-8 text-center space-y-4">
           <AlertCircle className="w-10 h-10 text-rose-500 mx-auto" />
           <h2 className="text-lg font-bold text-slate-900 dark:text-white">
@@ -269,13 +317,13 @@ export const StudySession: React.FC<StudySessionProps> = ({
               onClick={onExit}
               className="px-4 py-2 rounded-xl border border-paper-200 dark:border-slate-700 text-sm font-medium"
             >
-              返回学习区
+              返回
             </button>
             <button
               onClick={() => setSessionRun((n) => n + 1)}
               className="px-4 py-2 rounded-xl bg-sage-600 text-white text-sm font-semibold"
             >
-              重试加载
+              重试
             </button>
           </div>
         </div>
@@ -283,56 +331,92 @@ export const StudySession: React.FC<StudySessionProps> = ({
     );
   }
 
-  const phaseMeta = PHASE_META_MAP[snapshot.phase];
-
-  if (snapshot.phase === 'completed') {
-    const usedSec = SESSION_DURATION_SEC - remainingSec;
+  // -------------------- 首轮完成 -> 统一抽查过渡卡 --------------------
+  if (snapshot.phase === 'review_transition') {
     return (
-      <div className="max-w-xl mx-auto py-8">
-        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-8 shadow-sm text-center space-y-6">
-          <div className="w-16 h-16 mx-auto rounded-2xl bg-sage-100 dark:bg-sage-700/30 text-sage-600 dark:text-sage-300 flex items-center justify-center">
-            <CheckCircle2 className="w-9 h-9" />
+      <div className="max-w-lg mx-auto py-8 space-y-5">
+        <button
+          onClick={onExit}
+          className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-500 hover:text-slate-900 dark:hover:text-white"
+        >
+          <ArrowLeft className="w-4 h-4" /> 返回
+        </button>
+
+        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-7 shadow-sm text-center space-y-5">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+            <Sparkles className="w-3.5 h-3.5" /> 首轮通刷完成
           </div>
+
           <div className="space-y-2">
-            <h2 className="text-2xl font-bold text-slate-900 dark:text-white">
-              {zoneMeta.name} · 大循环已清零！
+            <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+              开始统一抽查本轮 {snapshot.pendingReviewCount} 个生词
             </h2>
-            <p className="text-sm text-slate-500 dark:text-slate-400">
-              所有模糊与不认识单词均已连续答对 2 次，学习状态已自动同步至 IndexedDB。
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              首轮已直接攻克 {snapshot.conqueredCount}/{snapshot.sessionTotalWords} 词。接下来打乱集中抽查剩余生词，答对即移出，答错会放到末尾稍后再来，轻松清零。
             </p>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
-            <div className="rounded-2xl bg-paper-50 dark:bg-slate-950 p-4 border border-paper-200/70 dark:border-slate-800">
-              <div className="text-xs text-slate-500">本轮覆盖</div>
-              <div className="text-2xl font-bold text-slate-900 dark:text-white font-mono mt-1">
-                {snapshot.coveredUniqueCount}
+          <button
+            onClick={handleStartUnifiedReview}
+            className="w-full py-3.5 px-5 rounded-2xl bg-sage-600 hover:bg-sage-500 text-white font-semibold shadow-sm transition-colors inline-flex items-center justify-center gap-2"
+          >
+            开始统一抽查（{snapshot.pendingReviewCount} 词）
+            <ArrowRight className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // -------------------- 本轮清零完成页 --------------------
+  if (snapshot.phase === 'completed') {
+    const usedSec = SESSION_DURATION_SEC - remainingSec;
+    return (
+      <div className="max-w-lg mx-auto py-8">
+        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 p-7 shadow-sm text-center space-y-6">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-sage-100 dark:bg-sage-700/30 text-sage-600 dark:text-sage-300 flex items-center justify-center">
+            <CheckCircle2 className="w-8 h-8" />
+          </div>
+          <div className="space-y-1.5">
+            <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+              {zoneMeta.shortName} · 本轮已全部攻克！
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              学习进度与遗忘曲线已自动保存至本地 IndexedDB。
+            </p>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2.5">
+            <div className="rounded-2xl bg-paper-50 dark:bg-slate-950 p-3.5 border border-paper-200/70 dark:border-slate-800">
+              <div className="text-[11px] text-slate-500">攻克词数</div>
+              <div className="text-xl font-bold text-slate-900 dark:text-white font-mono mt-0.5">
+                {snapshot.conqueredCount}
               </div>
             </div>
-            <div className="rounded-2xl bg-paper-50 dark:bg-slate-950 p-4 border border-paper-200/70 dark:border-slate-800">
-              <div className="text-xs text-slate-500">清零不熟词</div>
-              <div className="text-2xl font-bold text-sage-600 dark:text-sage-400 font-mono mt-1">
-                {snapshot.weakTotalCount}
+            <div className="rounded-2xl bg-paper-50 dark:bg-slate-950 p-3.5 border border-paper-200/70 dark:border-slate-800">
+              <div className="text-[11px] text-slate-500">抽查清零</div>
+              <div className="text-xl font-bold text-sage-600 dark:text-sage-400 font-mono mt-0.5">
+                {snapshot.initialWeakCount}
               </div>
             </div>
-            <div className="rounded-2xl bg-paper-50 dark:bg-slate-950 p-4 border border-paper-200/70 dark:border-slate-800">
-              <div className="text-xs text-slate-500">实际用时</div>
-              <div className="text-2xl font-bold text-slate-900 dark:text-white font-mono mt-1">
+            <div className="rounded-2xl bg-paper-50 dark:bg-slate-950 p-3.5 border border-paper-200/70 dark:border-slate-800">
+              <div className="text-[11px] text-slate-500">本次用时</div>
+              <div className="text-xl font-bold text-slate-900 dark:text-white font-mono mt-0.5">
                 {formatTimer(usedSec)}
               </div>
             </div>
           </div>
 
-          <div className="flex flex-col sm:flex-row gap-3 pt-2">
+          <div className="grid grid-cols-2 gap-3">
             <button
               onClick={onExit}
-              className="flex-1 py-3 px-4 rounded-xl border border-paper-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-medium hover:bg-paper-100 dark:hover:bg-slate-800 transition-colors"
+              className="py-3 px-4 rounded-xl border border-paper-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-sm font-medium"
             >
-              返回学习区
+              返回首页
             </button>
             <button
               onClick={() => setSessionRun((n) => n + 1)}
-              className="flex-1 py-3 px-4 rounded-xl bg-sage-600 hover:bg-sage-500 text-white font-semibold transition-colors inline-flex items-center justify-center gap-2"
+              className="py-3 px-4 rounded-xl bg-sage-600 hover:bg-sage-500 text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5"
             >
               <RotateCcw className="w-4 h-4" /> 再来一轮
             </button>
@@ -342,6 +426,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
     );
   }
 
+  const phaseMeta = PHASE_META_MAP[snapshot.phase];
   const isPlayingCurrentWord =
     audioState.isPlaying &&
     currentWord &&
@@ -357,123 +442,116 @@ export const StudySession: React.FC<StudySessionProps> = ({
       ? currentWord.phoneticUS || currentWord.phoneticUK
       : currentWord.phoneticUK || currentWord.phoneticUS
     : '';
-
   const hasExample = Boolean(currentWord?.example && currentWord.example.trim());
 
+  // 进度条以“本轮已攻克词数 / 目标总词数”为准
   const progressPercent =
     snapshot.sessionTotalWords > 0
       ? Math.min(
           100,
-          Math.round((snapshot.coveredUniqueCount / snapshot.sessionTotalWords) * 100)
+          Math.round((snapshot.conqueredCount / snapshot.sessionTotalWords) * 100)
         )
       : 0;
 
   return (
-    <div className="max-w-2xl mx-auto space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <button
-          onClick={onExit}
-          className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors"
-        >
-          <ArrowLeft className="w-4 h-4" />
-          <span>{zoneMeta.shortName}</span>
-        </button>
-
-        <div
-          className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold ${phaseMeta.badgeClass}`}
-          title={phaseMeta.description}
-        >
-          <Sparkles className="w-3.5 h-3.5" />
-          <span>{phaseMeta.label}</span>
-          {snapshot.phase !== 'final_clearance' ? (
-            <span className="opacity-75 font-mono">
-              第 {snapshot.batchIndex}/{snapshot.totalBatches} 组
-            </span>
-          ) : (
-            <span className="opacity-75 font-mono">
-              已清零 {snapshot.clearedWeakCount}/{snapshot.weakTotalCount}
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2 bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 rounded-full px-3 py-1">
-          <Clock
-            className={`w-3.5 h-3.5 ${
-              remainingSec <= 120
-                ? 'text-rose-500 animate-pulse'
-                : 'text-sage-600 dark:text-sage-400'
-            }`}
-          />
-          <span className="text-sm font-mono font-semibold text-slate-800 dark:text-slate-200">
-            {formatTimer(remainingSec)}
-          </span>
+    <div className="max-w-lg mx-auto min-h-[calc(100dvh-2rem)] flex flex-col justify-between gap-4">
+      {/* 极简沉浸态顶部：返回 + 阶段胶囊 + 倒计时 */}
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
           <button
-            onClick={() => setTimerPaused((p) => !p)}
-            title={timerPaused ? '继续计时' : '暂停计时'}
-            className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            onClick={onExit}
+            className="inline-flex items-center gap-1 text-sm font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
           >
-            {timerPaused ? (
-              <Play className="w-3.5 h-3.5" />
-            ) : (
-              <Pause className="w-3.5 h-3.5" />
-            )}
+            <ArrowLeft className="w-4 h-4" />
+            <span>{zoneMeta.shortName}</span>
           </button>
-        </div>
-      </div>
 
-      <div className="space-y-1">
-        <div className="h-1.5 w-full rounded-full bg-paper-200 dark:bg-slate-800 overflow-hidden">
           <div
-            className="h-full rounded-full bg-sage-500 transition-all duration-300"
-            style={{ width: `${progressPercent}%` }}
-          />
+            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold ${phaseMeta.badgeClass}`}
+          >
+            <Sparkles className="w-3 h-3" />
+            <span>{phaseMeta.label}</span>
+          </div>
+
+          <div className="flex items-center gap-1.5 bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 rounded-full px-2.5 py-1">
+            <Clock
+              className={`w-3.5 h-3.5 ${
+                remainingSec <= 120
+                  ? 'text-rose-500 animate-pulse'
+                  : 'text-sage-600 dark:text-sage-400'
+              }`}
+            />
+            <span className="text-xs font-mono font-semibold text-slate-800 dark:text-slate-200">
+              {formatTimer(remainingSec)}
+            </span>
+            <button
+              onClick={() => setTimerPaused((p) => !p)}
+              className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            >
+              {timerPaused ? (
+                <Play className="w-3 h-3" />
+              ) : (
+                <Pause className="w-3 h-3" />
+              )}
+            </button>
+          </div>
         </div>
-        <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-          <span>
-            已初筛 {snapshot.coveredUniqueCount}/{snapshot.sessionTotalWords} 词
-          </span>
-          <span>当前子队列剩余 {snapshot.activeQueueLength} 项</span>
+
+        {/* 攻克进度条 */}
+        <div className="space-y-1">
+          <div className="h-1.5 w-full rounded-full bg-paper-200 dark:bg-slate-800 overflow-hidden">
+            <div
+              className="h-full rounded-full bg-sage-500 transition-all duration-300"
+              style={{ width: `${progressPercent}%` }}
+            />
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+            <span>
+              已攻克 <strong className="font-mono text-sage-600 dark:text-sage-400">{snapshot.conqueredCount}</strong> / {snapshot.sessionTotalWords} 词
+            </span>
+            {snapshot.phase === 'first_pass' ? (
+              <span>
+                首轮 {snapshot.firstPassSeenCount + 1}/{snapshot.sessionTotalWords} · 待抽查 {snapshot.pendingReviewCount}
+              </span>
+            ) : (
+              <span>抽查池剩余 {snapshot.pendingReviewCount} 词</span>
+            )}
+          </div>
         </div>
       </div>
 
+      {/* 主词卡 */}
       {currentWord && (
         <div
           onClick={() => setRevealed((v) => !v)}
-          className="cursor-pointer select-none rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 shadow-sm hover:border-sage-400/70 transition-all p-7 sm:p-10 min-h-[340px] flex flex-col justify-between"
+          className="flex-1 cursor-pointer rounded-3xl bg-white dark:bg-slate-900 border border-paper-200 dark:border-slate-800 shadow-sm p-6 sm:p-8 flex flex-col justify-between min-h-[300px]"
         >
-          <div className="flex items-center justify-between text-xs text-slate-400 dark:text-slate-500">
-            <span className="font-mono">难度 Lv.{currentWord.difficulty}</span>
-            {snapshot.phase === 'final_clearance' && (
-              <span className="px-2.5 py-0.5 rounded-full bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-300 font-medium">
-                清零连对：{snapshot.currentStreakInClearance} / 2
-              </span>
-            )}
-            <span>{revealed ? '点击隐藏释义' : '按 Space 或点击展开释义'}</span>
+          <div className="flex items-center justify-between text-[11px] text-slate-400 dark:text-slate-500">
+            <span className="font-mono">Lv.{currentWord.difficulty}</span>
+            <span>{revealed ? '点击隐藏释义' : '轻点卡片或按 Space 查看释义'}</span>
           </div>
 
-          <div className="py-6 text-center space-y-4">
+          <div className="py-5 text-center space-y-3.5">
             <h2 className="text-4xl sm:text-5xl font-extrabold tracking-tight text-slate-900 dark:text-white break-words">
               {currentWord.word}
             </h2>
 
-            <div className="flex items-center justify-center gap-3 flex-wrap">
+            <div className="flex items-center justify-center">
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   audioPlayer.playWord(currentWord.word, true);
                 }}
-                className="inline-flex items-center gap-2.5 px-4 py-2 rounded-full bg-paper-100 dark:bg-slate-800 hover:bg-sage-50 dark:hover:bg-sage-700/30 text-slate-700 dark:text-slate-200 transition-colors"
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-paper-100 dark:bg-slate-800 hover:bg-sage-50 dark:hover:bg-sage-700/30 text-slate-700 dark:text-slate-200 transition-colors"
               >
-                <span className="text-xs font-semibold text-sage-600 dark:text-sage-400 uppercase">
+                <span className="text-[11px] font-semibold text-sage-600 dark:text-sage-400 uppercase">
                   {settings.accent}
                 </span>
                 {activePhonetic ? (
                   <span className="font-mono text-sm">{activePhonetic}</span>
                 ) : (
-                  <span className="text-xs text-slate-500 dark:text-slate-400">
-                    点击朗读
-                  </span>
+                  <span className="text-xs text-slate-500">点击朗读</span>
                 )}
 
                 {isPlayingCurrentWord ? (
@@ -496,45 +574,52 @@ export const StudySession: React.FC<StudySessionProps> = ({
           </div>
 
           {revealed ? (
-            <div className="pt-5 border-t border-paper-100 dark:border-slate-800 space-y-4">
+            <div className="pt-4 border-t border-paper-100 dark:border-slate-800 space-y-3">
               <div className="text-center">
                 {currentWord.pos && (
-                  <span className="inline-block px-2 py-0.5 mr-2 rounded bg-sage-50 dark:bg-sage-900/50 text-sage-700 dark:text-sage-300 text-xs font-mono font-semibold">
+                  <span className="inline-block px-2 py-0.5 mr-1.5 rounded bg-sage-50 dark:bg-sage-900/50 text-sage-700 dark:text-sage-300 text-xs font-mono font-semibold">
                     {currentWord.pos}
                   </span>
                 )}
-                <span className="text-xl font-bold text-slate-800 dark:text-slate-100">
+                <span className="text-lg sm:text-xl font-bold text-slate-800 dark:text-slate-100">
                   {currentWord.meaning}
                 </span>
               </div>
 
-              {/* 仅当词条包含真实非空例句/短语时展示，缺例句优雅隐藏 */}
+              {/* 同根词簇联想提示 */}
+              {rootSiblings.length >= 2 && (
+                <div className="rounded-xl bg-sage-50/70 dark:bg-sage-950/40 px-3 py-2 text-[11px] text-sage-800 dark:text-sage-300 flex items-center justify-center gap-1.5 flex-wrap">
+                  <GitBranch className="w-3.5 h-3.5 shrink-0" />
+                  <span className="font-semibold">同根词簇：</span>
+                  <span className="font-mono">{rootSiblings.join(' · ')}</span>
+                </div>
+              )}
+
               {hasExample && (
                 <div
                   onClick={(e) => {
                     e.stopPropagation();
                     audioPlayer.playSentence(currentWord.example, true);
                   }}
-                  title="点击朗读整句（快捷键 S）"
-                  className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 border border-paper-200/80 dark:border-slate-800 p-4 hover:border-sage-400 transition-colors flex items-start gap-3"
+                  className="rounded-2xl bg-paper-50 dark:bg-slate-950/70 border border-paper-200/80 dark:border-slate-800 p-3.5 flex items-start gap-2.5"
                 >
                   <div className="mt-0.5 shrink-0 text-sage-600 dark:text-sage-400">
                     {isPlayingCurrentSentence ? (
-                      <span className="flex items-end gap-0.5 h-4 w-4">
-                        <span className="w-1 h-full bg-sage-500 rounded-full animate-wave-1" />
-                        <span className="w-1 h-full bg-sage-500 rounded-full animate-wave-2" />
-                        <span className="w-1 h-full bg-sage-500 rounded-full animate-wave-3" />
+                      <span className="flex items-end gap-0.5 h-3.5 w-3.5">
+                        <span className="w-0.5 h-full bg-sage-500 rounded-full animate-wave-1" />
+                        <span className="w-0.5 h-full bg-sage-500 rounded-full animate-wave-2" />
+                        <span className="w-0.5 h-full bg-sage-500 rounded-full animate-wave-3" />
                       </span>
                     ) : (
                       <Volume2 className="w-4 h-4" />
                     )}
                   </div>
-                  <div className="space-y-1 text-left">
-                    <p className="text-sm font-medium text-slate-800 dark:text-slate-200 leading-relaxed">
+                  <div className="space-y-0.5 text-left">
+                    <p className="text-xs sm:text-sm font-medium text-slate-800 dark:text-slate-200 leading-relaxed">
                       {currentWord.example}
                     </p>
                     {currentWord.exampleCn && (
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
                         {currentWord.exampleCn}
                       </p>
                     )}
@@ -543,55 +628,54 @@ export const StudySession: React.FC<StudySessionProps> = ({
               )}
             </div>
           ) : (
-            <div className="pt-4 text-center text-xs text-slate-400 dark:text-slate-500">
-              先在脑中回想词义，再翻面核对
+            <div className="pt-3 text-center text-xs text-slate-400 dark:text-slate-500">
+              先回想中文释义，再翻面确认
             </div>
           )}
         </div>
       )}
 
-      <div className="grid grid-cols-3 gap-3">
-        <button
-          onClick={() => handleRate('unknown')}
-          className="group rounded-2xl py-3.5 px-3 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-950/70 border border-rose-200 dark:border-rose-900/70 text-rose-700 dark:text-rose-300 transition-all text-center"
-        >
-          <div className="font-bold text-base">不认识</div>
-          <div className="text-[11px] opacity-75 mt-0.5">
-            插队 +3/+10 · 快捷键 1
-          </div>
-        </button>
+      {/* 底部大拇指友好三档反馈按钮 */}
+      <div className="space-y-2 pb-1 safe-bottom">
+        <div className="grid grid-cols-3 gap-2.5">
+          <button
+            onClick={() => handleRate('unknown')}
+            className="rounded-2xl py-3.5 px-2 bg-rose-50 active:scale-[0.98] hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-950/70 border border-rose-200 dark:border-rose-900/70 text-rose-700 dark:text-rose-300 transition-all text-center"
+          >
+            <div className="font-bold text-base">不认识</div>
+            <div className="text-[10px] opacity-75 mt-0.5">
+              {snapshot.phase === 'first_pass' ? '稍后统一抽查' : '放回池尾'}
+            </div>
+          </button>
 
-        <button
-          onClick={() => handleRate('fuzzy')}
-          className="group rounded-2xl py-3.5 px-3 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-950/70 border border-amber-200 dark:border-amber-900/70 text-amber-800 dark:text-amber-300 transition-all text-center"
-        >
-          <div className="font-bold text-base">模糊</div>
-          <div className="text-[11px] opacity-75 mt-0.5">
-            插队 +8 · 快捷键 2
-          </div>
-        </button>
+          <button
+            onClick={() => handleRate('fuzzy')}
+            className="rounded-2xl py-3.5 px-2 bg-amber-50 active:scale-[0.98] hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-950/70 border border-amber-200 dark:border-amber-900/70 text-amber-800 dark:text-amber-300 transition-all text-center"
+          >
+            <div className="font-bold text-base">模糊</div>
+            <div className="text-[10px] opacity-75 mt-0.5">
+              {snapshot.phase === 'first_pass' ? '稍后统一抽查' : '放回池尾'}
+            </div>
+          </button>
 
-        <button
-          onClick={() => handleRate('known')}
-          className="group rounded-2xl py-3.5 px-3 bg-sage-600 hover:bg-sage-500 text-white shadow-sm transition-all text-center"
-        >
-          <div className="font-bold text-base">认识</div>
-          <div className="text-[11px] opacity-85 mt-0.5">
-            阶梯复习 · 快捷键 3
-          </div>
-        </button>
-      </div>
+          <button
+            onClick={() => handleRate('known')}
+            className="rounded-2xl py-3.5 px-2 bg-sage-600 active:scale-[0.98] hover:bg-sage-500 text-white shadow-sm transition-all text-center"
+          >
+            <div className="font-bold text-base">认识</div>
+            <div className="text-[10px] opacity-85 mt-0.5">攻克 +1</div>
+          </button>
+        </div>
 
-      <div className="hidden sm:flex items-center justify-center gap-4 text-[11px] text-slate-400 dark:text-slate-500 pt-1">
-        <span className="inline-flex items-center gap-1">
-          <Keyboard className="w-3.5 h-3.5" /> 快捷键：
-        </span>
-        <span>Space 翻面</span>
-        <span>1 不认识</span>
-        <span>2 模糊</span>
-        <span>3 认识</span>
-        <span>R 重读单词</span>
-        {hasExample && <span>S 朗读例句</span>}
+        <div className="hidden sm:flex items-center justify-center gap-3 text-[11px] text-slate-400">
+          <Keyboard className="w-3.5 h-3.5" />
+          <span>Space 翻面</span>
+          <span>1 不认识</span>
+          <span>2 模糊</span>
+          <span>3 认识</span>
+          <span>R 读词</span>
+          {hasExample && <span>S 读句</span>}
+        </div>
       </div>
     </div>
   );

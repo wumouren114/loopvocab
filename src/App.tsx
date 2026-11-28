@@ -2,11 +2,12 @@ import React, { useEffect, useState } from 'react';
 import type { AppSettings, ZoneId } from './types/vocab';
 import { SESSION_TARGET } from './engine/loopScheduler';
 import { audioPlayer } from './utils/audioPlayer';
-import { Navbar, type NavTab } from './components/Navbar';
+import { BottomTabBar, type BottomTab } from './components/BottomTabBar';
 import { ExamPrepHome } from './components/ExamPrepHome';
 import { StudySession } from './components/StudySession';
 import { VocabTestView } from './components/VocabTestView';
 import { WrongBookStats } from './components/WrongBookStats';
+import { SettingsView } from './components/SettingsView';
 
 const SETTINGS_STORAGE_KEY = 'loopvocab_settings_v1';
 
@@ -30,11 +31,11 @@ function loadInitialSettings(): AppSettings {
 }
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<NavTab>('prep');
+  const [activeTab, setActiveTab] = useState<BottomTab>('study');
   const [activeZone, setActiveZone] = useState<ZoneId | null>(null);
+  const [testImmersive, setTestImmersive] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(loadInitialSettings);
 
-  // 同步暗色模式 class 与 localStorage 持久化
   useEffect(() => {
     const root = document.documentElement;
     if (settings.darkMode) {
@@ -49,7 +50,6 @@ export const App: React.FC = () => {
     }
   }, [settings]);
 
-  // 同步全局发音配置到三层发音引擎
   useEffect(() => {
     audioPlayer.updateConfig({
       accent: settings.accent,
@@ -62,25 +62,27 @@ export const App: React.FC = () => {
     setSettings((prev) => ({ ...prev, ...patch }));
   };
 
-  const handleChangeTab = (tab: NavTab) => {
+  const handleChangeTab = (tab: BottomTab) => {
     audioPlayer.stopAll();
     setActiveTab(tab);
-    if (tab !== 'prep') {
+    if (tab !== 'study') {
       setActiveZone(null);
     }
   };
 
-  return (
-    <div className="min-h-screen flex flex-col">
-      <Navbar
-        activeTab={activeTab}
-        onChangeTab={handleChangeTab}
-        settings={settings}
-        onUpdateSettings={handleUpdateSettings}
-      />
+  // 进入「背词会话页」或「测试答题页」时自动进入沉浸态，隐藏底部 4 Tab 导航栏
+  const isImmersive =
+    (activeTab === 'study' && activeZone !== null) ||
+    (activeTab === 'test' && testImmersive);
 
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 py-6 sm:py-8">
-        {activeTab === 'prep' &&
+  return (
+    <div className="min-h-dvh flex flex-col safe-top">
+      <main
+        className={`flex-1 w-full mx-auto px-3.5 pt-3 ${
+          isImmersive ? 'pb-4' : 'pb-20'
+        }`}
+      >
+        {activeTab === 'study' &&
           (activeZone ? (
             <StudySession
               zone={activeZone}
@@ -104,11 +106,23 @@ export const App: React.FC = () => {
           <VocabTestView
             settings={settings}
             onUpdateSettings={handleUpdateSettings}
+            onImmersiveChange={setTestImmersive}
           />
         )}
 
         {activeTab === 'stats' && <WrongBookStats settings={settings} />}
+
+        {activeTab === 'settings' && (
+          <SettingsView
+            settings={settings}
+            onUpdateSettings={handleUpdateSettings}
+          />
+        )}
       </main>
+
+      {!isImmersive && (
+        <BottomTabBar activeTab={activeTab} onChangeTab={handleChangeTab} />
+      )}
     </div>
   );
 };

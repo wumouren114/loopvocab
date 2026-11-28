@@ -3,15 +3,24 @@ import { createDefaultProgress } from '../db/database';
 
 /**
  * ============================================================================
- * 20 分钟大循环背词调度引擎（LoopVocab Core Scheduler）
+ * LoopVocab V4 无压迫感两阶段背词调度引擎（LoopScheduler）
  * ============================================================================
- * 可配置核心常量：
- * - BATCH_SIZE     : 每小组词数（默认 5 词）
- * - SESSION_TARGET : 单次 20 分钟会话默认目标词数（默认 30 词，支持界面调节）
- * - REVIEW_RATIO   : 跨天旧词混入比例（默认 30% 旧词 + 70% 新词）
- * - REVIEW_STEP_DAYS: 连续“认识”时的艾宾浩斯阶梯复习间隔（天）
+ * 核心理念：取消“即时插队”的压迫感，改为“先顺滑通刷，后统一抽查”两阶段流：
+ *
+ * 1. 阶段一 `first_pass`（首轮通刷）：
+ *    - 选词按 REVIEW_RATIO (0.3) 混入跨天到期旧词 + 70% 新词（沿用词根聚类乱序）。
+ *    - 选「认识」：计入本轮已攻克进度（conqueredCount + 1），本轮不再出现。
+ *    - 选「模糊 / 不认识」：不计入进度，悄悄收入 `pendingReviewPool`，立刻切下一个新词，不打断节奏。
+ * 2. 过渡态 `review_transition`（首轮完成轻量提示）：
+ *    - 首轮所有词过完后，若 `pendingReviewPool` 非空，展示「首轮完成！开始统一抽查本轮 X 个生词」。
+ * 3. 阶段二 `unified_review`（生词统一抽查清零）：
+ *    - 打乱 `pendingReviewPool` 集中抽查。
+ *    - 答对（认识）：移出抽查池，计入已攻克进度（conqueredCount + 1）。
+ *    - 仍不会/模糊：放回当前抽查池末尾，等本轮其他生词过完后再出现，直到抽查池全部清零。
+ * 4. 跨天遗忘曲线（IndexedDB）：
+ *    - 认识：按 1 / 2 / 4 / 7 / 15 / 30 天阶梯递增（首次认识精准 +1 天）。
+ *    - 模糊 / 不认识：下次复习 +1 天（不认识 masteryLevel 归 0 且 errorCount + 1）。
  */
-export const BATCH_SIZE = 5;
 export const SESSION_TARGET = 30;
 export const REVIEW_RATIO = 0.3;
 export const REVIEW_STEP_DAYS = [1, 2, 4, 7, 15, 30] as const;
@@ -19,10 +28,9 @@ export const REVIEW_STEP_DAYS = [1, 2, 4, 7, 15, 30] as const;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export type LoopPhase =
-  | 'batch_initial'
-  | 'batch_rescan'
-  | 'ten_word_check'
-  | 'final_clearance'
+  | 'first_pass'
+  | 'review_transition'
+  | 'unified_review'
   | 'completed';
 
 export interface PhaseMeta {
@@ -33,34 +41,28 @@ export interface PhaseMeta {
 }
 
 export const PHASE_META_MAP: Record<LoopPhase, PhaseMeta> = {
-  batch_initial: {
-    phase: 'batch_initial',
-    label: '小组初筛',
-    description: '每 5 词为一组快速初筛，激活瞬时记忆',
+  first_pass: {
+    phase: 'first_pass',
+    label: '首轮通刷',
+    description: '顺滑过完本轮目标词，不会的词稍后统一抽查',
     badgeClass: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300',
   },
-  batch_rescan: {
-    phase: 'batch_rescan',
-    label: '组内小循环回扫',
-    description: '立即回扫本组模糊/不认识的单词',
+  review_transition: {
+    phase: 'review_transition',
+    label: '首轮完成',
+    description: '准备统一抽查本轮标记的生词',
     badgeClass: 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300',
   },
-  ten_word_check: {
-    phase: 'ten_word_check',
-    label: '前10词混合抽查',
-    description: '每 2 个小组进行一次跨组混合抽查巩固',
+  unified_review: {
+    phase: 'unified_review',
+    label: '生词统一抽查',
+    description: '集中攻克本轮不会/模糊词，答对即移出抽查池',
     badgeClass: 'bg-sky-100 text-sky-800 dark:bg-sky-950/70 dark:text-sky-300',
-  },
-  final_clearance: {
-    phase: 'final_clearance',
-    label: '大循环清零',
-    description: '本轮全部不熟词汇总，连续答对 2 次方可清零',
-    badgeClass: 'bg-rose-100 text-rose-800 dark:bg-rose-950/70 dark:text-rose-300',
   },
   completed: {
     phase: 'completed',
     label: '本轮已清零',
-    description: '恭喜完成本轮 20 分钟大循环！',
+    description: '恭喜完成本轮学习与生词抽查！',
     badgeClass: 'bg-sage-100 text-sage-700 dark:bg-sage-700/40 dark:text-sage-100',
   },
 };
@@ -69,14 +71,11 @@ export interface LoopSessionSnapshot {
   zone: ZoneId;
   phase: LoopPhase;
   currentWord: VocabWord | null;
-  batchIndex: number;
-  totalBatches: number;
-  sessionTotalWords: number;
-  coveredUniqueCount: number;
-  activeQueueLength: number;
-  weakTotalCount: number;
-  clearedWeakCount: number;
-  currentStreakInClearance: number;
+  sessionTotalWords: number; // 本轮规划的总词数
+  conqueredCount: number; // 本轮已攻克词数（进度条分子：仅答对才 +1）
+  firstPassSeenCount: number; // 首轮已过词数
+  pendingReviewCount: number; // 待抽查池剩余生词数
+  initialWeakCount: number; // 首轮进入待抽查池的生词总数
   stats: {
     unknown: number;
     fuzzy: number;
@@ -93,14 +92,8 @@ function shuffle<T>(items: T[]): T[] {
   return arr;
 }
 
-function insertAtOffset<T>(queue: T[], item: T, offsetOneBased: number): void {
-  const targetIndex = Math.min(Math.max(0, offsetOneBased - 1), queue.length);
-  queue.splice(targetIndex, 0, item);
-}
-
 /**
- * 根据用户评分计算更新后的 IndexedDB WordProgress 状态
- * 同时写入轻量单词快照，供错词本免加载大 JSON 直接渲染
+ * 计算更新后的 IndexedDB WordProgress 状态（含轻快照字段）
  */
 export function computeNextWordProgress(
   prev: WordProgress | undefined,
@@ -143,7 +136,7 @@ export function computeNextWordProgress(
     };
   }
 
-  // 修复 LVP-02：首次“认识”（masteryLevel=0）取第 0 档 +1 天，后续依次 2/4/7/15/30 天
+  // 首次“认识”（masteryLevel=0）取第 0 档 +1 天，后续依次 2/4/7/15/30 天
   const stepDays = REVIEW_STEP_DAYS[base.masteryLevel] ?? 30;
   const nextLevel = Math.min(5, base.masteryLevel + 1);
   return {
@@ -159,19 +152,15 @@ export function computeNextWordProgress(
 
 export class LoopScheduler {
   private readonly zone: ZoneId;
-  private readonly wordMap: Map<string, VocabWord>;
-  private readonly batches: VocabWord[][] = [];
+  private readonly sessionTotalWords: number;
 
-  private phase: LoopPhase = 'batch_initial';
-  private currentBatchIdx = 0;
-  private activeQueue: VocabWord[] = [];
+  private phase: LoopPhase = 'first_pass';
+  private firstPassQueue: VocabWord[] = [];
+  private pendingReviewPool: VocabWord[] = [];
 
-  private currentBatchWeakIds = new Set<string>();
-  private coveredUniqueIds = new Set<string>();
-  private sessionWeakIds = new Set<string>();
-  private clearanceStreak = new Map<string, number>();
-  private clearedWeakIds = new Set<string>();
-
+  private conqueredIds = new Set<string>();
+  private firstPassSeenCount = 0;
+  private initialWeakCount = 0;
   private stats = { unknown: 0, fuzzy: 0, known: 0 };
 
   constructor(
@@ -181,21 +170,18 @@ export class LoopScheduler {
     sessionTarget: number = SESSION_TARGET
   ) {
     this.zone = zone;
-    this.wordMap = new Map(zoneWords.map((w) => [w.wordId, w]));
-
     const selected = this.selectSessionWords(zoneWords, progressMap, sessionTarget);
+    this.sessionTotalWords = selected.length;
+    this.firstPassQueue = [...selected];
 
-    for (let i = 0; i < selected.length; i += BATCH_SIZE) {
-      this.batches.push(selected.slice(i, i + BATCH_SIZE));
-    }
-
-    if (this.batches.length === 0) {
+    if (this.firstPassQueue.length === 0) {
       this.phase = 'completed';
-    } else {
-      this.startBatch(0);
     }
   }
 
+  /**
+   * 选词策略：按 REVIEW_RATIO (0.3) 混入跨天到期旧词 + 70% 新词（保留词根聚类相邻顺序）
+   */
   private selectSessionWords(
     zoneWords: VocabWord[],
     progressMap: Map<string, WordProgress>,
@@ -216,6 +202,7 @@ export class LoopScheduler {
         return pa.nextReviewAt - pb.nextReviewAt;
       });
 
+    // 新词保持原始 JSON 中的词根聚类相邻顺序，便于联想记忆
     const newWords = zoneWords.filter((w) => {
       const p = progressMap.get(w.wordId);
       return !p || p.status === 'new';
@@ -234,7 +221,12 @@ export class LoopScheduler {
     const chosenReviews = dueReviewWords.slice(0, desiredReviewCount);
     const chosenIds = new Set(chosenReviews.map((w) => w.wordId));
 
-    const pool = [...newWords, ...dueReviewWords.slice(desiredReviewCount), ...learningRest, ...masteredRest];
+    const pool = [
+      ...newWords,
+      ...dueReviewWords.slice(desiredReviewCount),
+      ...learningRest,
+      ...masteredRest,
+    ];
     const chosenOthers: VocabWord[] = [];
     for (const w of pool) {
       if (chosenReviews.length + chosenOthers.length >= effectiveTarget) break;
@@ -244,169 +236,104 @@ export class LoopScheduler {
       }
     }
 
-    const result: VocabWord[] = [];
-    let rIdx = 0;
-    let oIdx = 0;
-    while (result.length < effectiveTarget && (rIdx < chosenReviews.length || oIdx < chosenOthers.length)) {
-      if (rIdx < chosenReviews.length && (result.length % 3 === 0 || oIdx >= chosenOthers.length)) {
-        result.push(chosenReviews[rIdx++]);
-      } else if (oIdx < chosenOthers.length) {
-        result.push(chosenOthers[oIdx++]);
-      }
-    }
-    return result;
+    // 先过跨天到期旧词，再顺滑进入同词根聚类新词（不打散同根词簇）
+    return [...chosenReviews, ...chosenOthers].slice(0, effectiveTarget);
   }
 
-  private startBatch(batchIdx: number): void {
-    this.currentBatchIdx = batchIdx;
-    this.phase = 'batch_initial';
-    this.currentBatchWeakIds.clear();
-    this.activeQueue = [...this.batches[batchIdx]];
+  private getActiveQueue(): VocabWord[] {
+    if (this.phase === 'first_pass') return this.firstPassQueue;
+    if (this.phase === 'unified_review') return this.pendingReviewPool;
+    return [];
   }
 
   public getCurrentWord(): VocabWord | null {
-    if (this.phase === 'completed' || this.activeQueue.length === 0) return null;
-    return this.activeQueue[0];
+    const q = this.getActiveQueue();
+    return q.length > 0 ? q[0] : null;
   }
 
   public peekUpcomingWords(count = 2): VocabWord[] {
-    if (this.activeQueue.length <= 1) return [];
-    return this.activeQueue.slice(1, 1 + count);
+    const q = this.getActiveQueue();
+    if (q.length <= 1) return [];
+    return q.slice(1, 1 + count);
+  }
+
+  /**
+   * 从 `review_transition` 过渡态正式进入阶段二：打乱待抽查池并开始统一抽查
+   */
+  public startUnifiedReview(): void {
+    if (this.phase !== 'review_transition') return;
+    if (this.pendingReviewPool.length === 0) {
+      this.phase = 'completed';
+      return;
+    }
+    this.pendingReviewPool = shuffle(this.pendingReviewPool);
+    this.phase = 'unified_review';
   }
 
   public getSnapshot(): LoopSessionSnapshot {
-    const current = this.getCurrentWord();
-    const totalWords = this.batches.reduce((sum, b) => sum + b.length, 0);
     return {
       zone: this.zone,
       phase: this.phase,
-      currentWord: current,
-      batchIndex: Math.min(this.currentBatchIdx + 1, Math.max(1, this.batches.length)),
-      totalBatches: this.batches.length,
-      sessionTotalWords: totalWords,
-      coveredUniqueCount: this.coveredUniqueIds.size,
-      activeQueueLength: this.activeQueue.length,
-      weakTotalCount: this.sessionWeakIds.size,
-      clearedWeakCount: this.clearedWeakIds.size,
-      currentStreakInClearance:
-        this.phase === 'final_clearance' && current
-          ? this.clearanceStreak.get(current.wordId) ?? 0
-          : 0,
+      currentWord: this.getCurrentWord(),
+      sessionTotalWords: this.sessionTotalWords,
+      conqueredCount: this.conqueredIds.size,
+      firstPassSeenCount: this.firstPassSeenCount,
+      pendingReviewCount: this.pendingReviewPool.length,
+      initialWeakCount: this.initialWeakCount,
       stats: { ...this.stats },
     };
   }
 
+  /**
+   * 提交当前单词评分：
+   * - 阶段一（first_pass）：
+   *   - 认识：计入 conqueredIds（进度 +1），不再出现
+   *   - 模糊/不认识：不计入进度，悄悄收入 pendingReviewPool，直接下一个词
+   * - 阶段二（unified_review）：
+   *   - 认识：移出抽查池并计入 conqueredIds（进度 +1）
+   *   - 模糊/不认识：放回抽查池末尾，等其他生词过完后再出现
+   */
   public submitRating(rating: RatingType): VocabWord | null {
-    const current = this.activeQueue.shift();
-    if (!current) return null;
+    if (this.phase === 'first_pass') {
+      const current = this.firstPassQueue.shift();
+      if (!current) return null;
 
-    this.coveredUniqueIds.add(current.wordId);
-    this.stats[rating] += 1;
+      this.firstPassSeenCount += 1;
+      this.stats[rating] += 1;
 
-    if (this.phase === 'final_clearance') {
       if (rating === 'known') {
-        const nextStreak = (this.clearanceStreak.get(current.wordId) ?? 0) + 1;
-        this.clearanceStreak.set(current.wordId, nextStreak);
-        if (nextStreak >= 2) {
-          this.clearedWeakIds.add(current.wordId);
-        } else {
-          insertAtOffset(this.activeQueue, current, Math.min(5, this.activeQueue.length + 1));
-        }
-      } else if (rating === 'fuzzy') {
-        this.clearanceStreak.set(current.wordId, 0);
-        insertAtOffset(this.activeQueue, current, 8);
+        this.conqueredIds.add(current.wordId);
       } else {
-        this.clearanceStreak.set(current.wordId, 0);
-        insertAtOffset(this.activeQueue, current, 3);
-        insertAtOffset(this.activeQueue, current, 10);
+        this.pendingReviewPool.push(current);
       }
 
-      if (this.activeQueue.length === 0) {
+      if (this.firstPassQueue.length === 0) {
+        this.initialWeakCount = this.pendingReviewPool.length;
+        this.phase =
+          this.pendingReviewPool.length > 0 ? 'review_transition' : 'completed';
+      }
+      return current;
+    }
+
+    if (this.phase === 'unified_review') {
+      const current = this.pendingReviewPool.shift();
+      if (!current) return null;
+
+      this.stats[rating] += 1;
+
+      if (rating === 'known') {
+        this.conqueredIds.add(current.wordId);
+      } else {
+        // 仍不会或模糊：放回当前抽查池末尾，避免连续压迫复现
+        this.pendingReviewPool.push(current);
+      }
+
+      if (this.pendingReviewPool.length === 0) {
         this.phase = 'completed';
       }
       return current;
     }
 
-    if (rating === 'unknown') {
-      this.sessionWeakIds.add(current.wordId);
-      if (this.phase === 'batch_initial') {
-        this.currentBatchWeakIds.add(current.wordId);
-      }
-      insertAtOffset(this.activeQueue, current, 3);
-      insertAtOffset(this.activeQueue, current, 10);
-    } else if (rating === 'fuzzy') {
-      this.sessionWeakIds.add(current.wordId);
-      if (this.phase === 'batch_initial') {
-        this.currentBatchWeakIds.add(current.wordId);
-      }
-      insertAtOffset(this.activeQueue, current, 8);
-    }
-
-    if (this.activeQueue.length === 0) {
-      this.advancePhase();
-    }
-
-    return current;
-  }
-
-  private advancePhase(): void {
-    if (this.phase === 'batch_initial') {
-      if (this.currentBatchWeakIds.size > 0) {
-        const rescanWords = Array.from(this.currentBatchWeakIds)
-          .map((id) => this.wordMap.get(id))
-          .filter((w): w is VocabWord => Boolean(w));
-        this.currentBatchWeakIds.clear();
-        this.phase = 'batch_rescan';
-        this.activeQueue = shuffle(rescanWords);
-        return;
-      }
-      this.proceedAfterBatchCleared();
-      return;
-    }
-
-    if (this.phase === 'batch_rescan') {
-      this.proceedAfterBatchCleared();
-      return;
-    }
-
-    if (this.phase === 'ten_word_check') {
-      this.moveToNextBatchOrFinalClearance();
-    }
-  }
-
-  private proceedAfterBatchCleared(): void {
-    const completedBatchNumber = this.currentBatchIdx + 1;
-    if (completedBatchNumber % 2 === 0 && this.currentBatchIdx >= 1) {
-      const prevBatch = this.batches[this.currentBatchIdx - 1] ?? [];
-      const currBatch = this.batches[this.currentBatchIdx] ?? [];
-      const tenWords = shuffle([...prevBatch, ...currBatch]);
-      this.phase = 'ten_word_check';
-      this.activeQueue = tenWords;
-      return;
-    }
-    this.moveToNextBatchOrFinalClearance();
-  }
-
-  private moveToNextBatchOrFinalClearance(): void {
-    if (this.currentBatchIdx + 1 < this.batches.length) {
-      this.startBatch(this.currentBatchIdx + 1);
-      return;
-    }
-
-    if (this.sessionWeakIds.size > 0) {
-      const weakWords = Array.from(this.sessionWeakIds)
-        .map((id) => this.wordMap.get(id))
-        .filter((w): w is VocabWord => Boolean(w));
-
-      this.clearanceStreak.clear();
-      this.clearedWeakIds.clear();
-      weakWords.forEach((w) => this.clearanceStreak.set(w.wordId, 0));
-
-      this.phase = 'final_clearance';
-      this.activeQueue = shuffle(weakWords);
-      return;
-    }
-
-    this.phase = 'completed';
+    return null;
   }
 }
